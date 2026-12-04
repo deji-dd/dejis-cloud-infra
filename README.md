@@ -7,9 +7,10 @@ Cloud infrastructure configuration and automated deployment pipeline for `dejis-
 This repository manages containerized services running on the `dejis-cloud` instance, featuring:
 
 - **PostgreSQL via IPC**: Runs `postgres:18` with TCP disabled (`listen_addresses=''`). All database communication occurs strictly over Unix Domain Sockets mounted at `/var/run/postgres-sockets` on the host.
+- **Redis via IPC**: Runs `redis:latest` (Redis 8) with TCP disabled (`--port 0`) and AOF persistence. All cache and key-value traffic goes over the Unix socket at `/var/run/redis-sockets/redis.sock` and requires `AUTH` using `REDIS_PASSWORD` from `.env`.
 - **Beszel Monitoring**: Runs `henrygd/beszel:latest` (central dashboard on port `8090`) and `henrygd/beszel-agent:latest` (lightweight host and Docker metrics agent connected via IPC Unix socket).
 - **Keyless CI/CD Deployment**: Automated GitHub Actions workflow that connects via Tailscale OAuth and executes deployments over **Tailscale SSH** (no static private SSH keys).
-- **Verified Cloudflare R2 Backups**: Daily automated backup that dumps PostgreSQL, verifies the uploaded archive by MD5 before it is promoted, then rotates it under a GFS scheme (7 daily / 4 weekly / 12 monthly) in R2. The legacy Tailscale-SSH-to-GCP path has been retired; R2 is the sole destination.
+- **Verified Cloudflare R2 Backups**: Daily automated backup that dumps PostgreSQL and snapshots Redis, verifies each uploaded archive by MD5 before promotion, then rotates both under a GFS scheme (7 daily / 4 weekly / 12 monthly) in R2. Redis uses a separate `redis/` prefix tree so the two services never skew each other's tripwire or retention. The legacy Tailscale-SSH-to-GCP path has been retired; R2 is the sole destination.
 
 ---
 
@@ -20,6 +21,7 @@ All instance services run as separate, isolated containers orchestrated through 
 | Service | Image | Purpose | Network / Access |
 | :--- | :--- | :--- | :--- |
 | `postgres` | `postgres:18` | Primary database | IPC only via `/var/run/postgres-sockets` (TCP disabled) |
+| `redis` | `redis:latest` | In-memory cache & key-value store | IPC only via `/var/run/redis-sockets/redis.sock` (TCP disabled, password required) |
 | `beszel` | `henrygd/beszel:latest` | Monitoring Web UI & Hub | Port `8090` |
 | `beszel-agent` | `henrygd/beszel-agent:latest` | Metrics & Docker stats collector | `network_mode: host`, communicates with hub via IPC socket |
 
@@ -65,6 +67,52 @@ docker exec postgres psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" \
 
 ---
 
+## Redis
+
+Redis is TCP-disabled (`--port 0`) and reachable only through the Unix socket bind-mounted at `/var/run/redis-sockets/redis.sock` on the host. AOF persistence is enabled (`--appendonly yes`) so data survives restarts in the `redis_data` volume.
+
+`:latest` is intentional here (currently Redis 8): unlike PostgreSQL, Redis major upgrades keep RDB/AOF files backward-compatible, so there is no destructive data migration. PostgreSQL stays pinned at `postgres:18` for the opposite reason.
+
+The socket is world-writable (`--unixsocketperm 777`) so containers can reach it, so `requirepass` is enabled as defense-in-depth. The password lives only in the gitignored `.env` as `REDIS_PASSWORD`, and compose refuses to start Redis if it is unset. Clients must authenticate — use `REDISCLI_AUTH` to avoid exposing the password on the command line:
+
+```bash
+# From the host
+REDISCLI_AUTH="$REDIS_PASSWORD" redis-cli -s /var/run/redis-sockets/redis.sock ping
+
+# From inside the redis container (REDISCLI_AUTH is already injected by compose)
+docker exec redis redis-cli -s /var/run/redis/redis.sock ping
+```
+
+After changing the password, sync it and redeploy:
+
+```bash
+./scripts/sync-env.sh
+docker compose up -d redis
+```
+
+### Memory cap
+
+`--maxmemory` is set to `512mb` by default (`${REDIS_MAXMEMORY:-...}` override). That figure is based on measured headroom on `dejis-cloud`: 3.8 GiB total RAM, ~1.8 GiB available, with postgres using ~1.06 GiB, the `sentinel-*` containers ~290 MiB and everything else ~160 MiB. Capping Redis at ~13% of host RAM leaves ~1.3 GiB available. Policy is `noeviction`, so a full queue returns write errors rather than silently dropping jobs. Note that `maxmemory` limits the *dataset*, not total process RSS — fragmentation, client buffers and AOF-rewrite buffers can push actual usage higher.
+
+Verify the cap and current usage:
+
+```bash
+docker exec redis redis-cli -s /var/run/redis/redis.sock config get maxmemory
+docker exec redis redis-cli -s /var/run/redis/redis.sock info memory | grep -E 'used_memory_human|maxmemory_human'
+```
+
+### Backups
+
+`scripts/backup-to-r2.sh` now also takes a consistent Redis snapshot with `redis-cli --rdb` over the Unix socket (non-blocking), gzips it, and runs it through the same MD5 verification, `.partial` → promotion, GFS rotation and size-tripwire pipeline as the Postgres dump — under `redis/daily/`, `redis/weekly/` and `redis/monthly/` so the two services don't share retention slots. Redis is skipped cleanly if its container isn't running.
+
+Restore a snapshot by downloading the object, decompressing it, and placing it in the `redis_data` volume as `dump.rdb` before starting Redis (with AOF enabled, the AOF will take precedence — remove/rename `appendonlydir` if restoring a standalone RDB).
+
+### Socket directories survive reboots
+
+`/var/run` is tmpfs, so both socket directories vanish on reboot; Docker would otherwise recreate them root-owned with `0755`, breaking both services. [`systemd/tmpfiles.d/dejis-cloud-sockets.conf`](systemd/tmpfiles.d/dejis-cloud-sockets.conf) is installed to `/etc/tmpfiles.d/` on every deploy and applied with `systemd-tmpfiles --create`, so the directories are recreated with owner `999:999` and mode `0777` at each boot.
+
+---
+
 ## Beszel Monitoring Setup
 
 1. **Deploy Containers**:
@@ -94,9 +142,11 @@ docker exec postgres psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" \
 ├── .github/workflows/
 │   └── deploy.yml         # CI/CD deployment pipeline via Tailscale SSH
 ├── scripts/
-│   ├── backup-to-r2.sh    # Cluster backup -> Cloudflare R2, MD5-verified, GFS rotation
+│   ├── backup-to-r2.sh    # Postgres + Redis backups -> Cloudflare R2, MD5-verified, GFS rotation
 │   └── sync-env.sh        # Secure local-to-server .env sync script
-├── docker-compose.yml     # Multi-container service definitions (Postgres, Beszel)
+├── systemd/tmpfiles.d/
+│   └── dejis-cloud-sockets.conf  # Recreate Postgres/Redis socket dirs at boot
+├── docker-compose.yml     # Multi-container service definitions (Postgres, Redis, Beszel)
 └── .gitignore
 ```
 

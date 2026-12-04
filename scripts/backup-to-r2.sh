@@ -2,7 +2,7 @@
 set -euo pipefail
 
 # ==============================================================================
-# PostgreSQL cluster backup -> Cloudflare R2, with GFS rotation.
+# PostgreSQL cluster backup + Redis snapshot -> Cloudflare R2, with GFS rotation.
 #
 # Design notes (each of these was verified empirically against the live bucket):
 #
@@ -33,6 +33,12 @@ set -euo pipefail
 #    must be configured out-of-band:  rclone config show r2
 #    e.g. endpoint = https://<ACCOUNT_ID>.r2.cloudflarestorage.com
 #         provider = Cloudflare, acl = private
+#
+#  * Redis snapshots live under their own redis/daily|weekly|monthly prefix tree.
+#    Sharing the postgres prefixes would mix file types, skew the postgres size
+#    tripwire, and make GFS pruning count both services against one quota.
+#    Snapshots are taken with `redis-cli --rdb` over the Unix socket, which uses
+#    SYNC to get a consistent RDB without blocking the live server.
 #
 #  * R2 is the SOLE destination. This script must not touch the legacy GCP box
 #    or any SSH target: that host was undersized for the job and its involvement
@@ -140,7 +146,7 @@ r2_prune() {
 }
 
 echo "=================================================="
-echo "PostgreSQL cluster backup -> R2"
+echo "PostgreSQL cluster + Redis snapshot -> R2"
 echo "Started:       ${STAMP}"
 echo "Container:     ${CONTAINER_NAME}"
 echo "Destination:   ${R2_DAILY}"
@@ -242,6 +248,98 @@ echo "==> Rotating (GFS)..."
 r2_prune daily   "${KEEP_DAILY}"
 r2_prune weekly  "${KEEP_WEEKLY}"
 r2_prune monthly "${KEEP_MONTHLY}"
+
+# ==============================================================================
+# Redis snapshot -> R2 (separate prefix tree; see design notes at the top)
+# ==============================================================================
+
+REDIS_CONTAINER="${REDIS_CONTAINER:-redis}"
+REDIS_SNAPSHOT_FILE="redis_snapshot_${STAMP}.rdb.gz"
+REDIS_STAGING_FILE="${STAGING}/${REDIS_SNAPSHOT_FILE}"
+REDIS_R2_DAILY="${R2_BASE}/redis/daily/${REDIS_SNAPSHOT_FILE}"
+REDIS_R2_WEEKLY="${R2_BASE}/redis/weekly/$(date +'%Y-%m-%d').rdb.gz"
+REDIS_R2_MONTHLY="${R2_BASE}/redis/monthly/$(date +'%Y-%m').rdb.gz"
+REDIS_R2_PARTIAL="${REDIS_R2_DAILY}.partial"
+
+backup_redis() {
+  echo "==> Redis snapshot -> R2 (${REDIS_R2_DAILY})"
+
+  # A restarting/not-yet-deployed Redis is not a backup outage -- skip cleanly.
+  if ! docker inspect -f '{{.State.Running}}' "${REDIS_CONTAINER}" 2>/dev/null | grep -q true; then
+    echo "==> Redis container '${REDIS_CONTAINER}' is not running; skipping Redis backup."
+    return 0
+  fi
+
+  # --rdb uses SYNC to fetch a consistent RDB without blocking the server.
+  # `--rdb -` streams it to stdout (redis-cli writes progress to stderr), so
+  # there is no temp file inside the container to clean up. REDISCLI_AUTH
+  # authenticates over the Unix socket.
+  echo "==> Capturing consistent RDB snapshot + compressing..."
+  docker exec -e REDISCLI_AUTH="${REDIS_PASSWORD:-}" "${REDIS_CONTAINER}" \
+    redis-cli -s /var/run/redis/redis.sock --rdb - \
+    | gzip -c > "${REDIS_STAGING_FILE}"
+
+  local local_size local_md5 prev_size remote_md5 remote_size
+  local_size="$(stat -c%s "${REDIS_STAGING_FILE}")"
+  local_md5="$(md5sum "${REDIS_STAGING_FILE}" | cut -d' ' -f1)"
+  echo "==> Snapshot complete: ${local_size} bytes, md5 ${local_md5}"
+
+  if [ "${local_size}" -lt 1024 ]; then
+    echo "==> ERROR: Redis snapshot is implausibly small (${local_size} bytes). Aborting." >&2
+    return 1
+  fi
+
+  prev_size="$(rclone lsl "${R2_BASE}/redis/daily/" 2>/dev/null | sort -k2 | tail -1 | awk '{print $1}')"
+  if [ -n "${prev_size}" ] && [ "${prev_size}" -gt 0 ] 2>/dev/null; then
+    if [ "${local_size}" -lt $(( prev_size * 50 / 100 )) ]; then
+      echo "==> ERROR: Redis snapshot ${local_size}B is <50% of previous (${prev_size}B). Aborting." >&2
+      return 1
+    fi
+    echo "==> Size tripwire OK (${local_size}B vs ${prev_size}B previous)"
+  else
+    echo "==> Size tripwire skipped (no previous Redis snapshot)"
+  fi
+
+  echo "==> Uploading Redis snapshot to R2..."
+  rclone copyto "${REDIS_STAGING_FILE}" "${REDIS_R2_PARTIAL}" "${RCLONE_OPTS[@]}" -v 2>&1 | tail -3
+
+  remote_md5="$(rclone lsjson "${REDIS_R2_PARTIAL}" --hash 2>/dev/null \
+    | grep -o '"md5":"[a-f0-9]*"' | head -1 | cut -d'"' -f4)"
+  remote_size="$(rclone lsl "${REDIS_R2_PARTIAL}" 2>/dev/null | awk '{print $1}')"
+
+  if [ "${remote_md5}" = "${local_md5}" ]; then
+    echo "==> Verified: md5 matches (${local_md5})"
+  elif [ -n "${remote_md5}" ] && [ -n "${remote_size}" ] && [ "${remote_size}" = "${local_size}" ]; then
+    echo "==> WARNING: MD5 unavailable from R2; size matches (${local_size}B). Proceeding." >&2
+  else
+    echo "==> ERROR: verification FAILED for ${REDIS_SNAPSHOT_FILE}" >&2
+    echo "    local : size=${local_size} md5=${local_md5}" >&2
+    echo "    remote: size=${remote_size:-?} md5=${remote_md5:-?}" >&2
+    echo "    Corrupt object left at ${REDIS_R2_PARTIAL} for inspection." >&2
+    echo "    Existing Redis backups NOT touched. Nothing pruned." >&2
+    return 1
+  fi
+
+  rclone moveto "${REDIS_R2_PARTIAL}" "${REDIS_R2_DAILY}" "${RCLONE_OPTS[@]}" 2>&1 | tail -2
+  echo "==> Promoted to redis/daily/${REDIS_SNAPSHOT_FILE}"
+
+  # Same locked-object semantics as the postgres weekly/monthly promotion.
+  if [ "${DOW}" = "1" ] || [ "${FORCE_WEEKLY:-0}" = "1" ]; then
+    R2_PROMOTE_TARGET="${REDIS_R2_WEEKLY}"
+    promote_if_absent redis/weekly
+  fi
+  if [ "${DOM}" = "01" ] || [ "${FORCE_MONTHLY:-0}" = "1" ]; then
+    R2_PROMOTE_TARGET="${REDIS_R2_MONTHLY}"
+    promote_if_absent redis/monthly
+  fi
+
+  echo "==> Rotating Redis GFS..."
+  r2_prune redis/daily   "${KEEP_DAILY}"
+  r2_prune redis/weekly  "${KEEP_WEEKLY}"
+  r2_prune redis/monthly "${KEEP_MONTHLY}"
+}
+
+backup_redis
 
 echo "=================================================="
 echo "==> All done: $(date +'%Y-%m-%d_%H-%M-%S')  (R2_OK=${R2_OK})"

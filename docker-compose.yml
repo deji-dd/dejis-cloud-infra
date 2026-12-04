@@ -41,6 +41,44 @@ services:
       retries: 5
       start_period: 15s
 
+  redis:
+    image: redis:latest
+    container_name: redis
+    restart: unless-stopped
+    # --port 0 disables TCP listening completely, forcing IPC (Unix Domain Socket) only.
+    # --appendonly yes enables AOF persistence so data survives restarts.
+    # requirepass is defense-in-depth: --unixsocketperm 777 lets any local process
+    # reach the socket, so it must still authenticate. REDIS_PASSWORD has no
+    # insecure default in git — it must be set in .env.
+    #
+    # maxmemory defaults to 512mb (~13% of the 3.8GiB host). Measured: postgres
+    # 1.06GiB, sentinels ~290MiB, everything else ~160MiB, ~1.8GiB available --
+    # so this leaves ~1.3GiB headroom. Override via REDIS_MAXMEMORY in .env.
+    # noeviction is explicit for intent (already Redis's default): a full queue
+    # fails writes instead of silently evicting jobs.
+    command: >-
+      redis-server
+      --port 0
+      --unixsocket /var/run/redis/redis.sock
+      --unixsocketperm 777
+      --appendonly yes
+      --maxmemory ${REDIS_MAXMEMORY:-512mb}
+      --maxmemory-policy noeviction
+      --requirepass ${REDIS_PASSWORD:?REDIS_PASSWORD must be set in .env}
+    environment:
+      # redis-cli reads this for AUTH, keeping the healthcheck's password off its command line.
+      REDISCLI_AUTH: ${REDIS_PASSWORD:?REDIS_PASSWORD must be set in .env}
+    volumes:
+      # Host socket directory mounted to Redis standard socket directory for IPC
+      - /var/run/redis-sockets:/var/run/redis
+      # Persistent AOF/RDB storage
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "-s", "/var/run/redis/redis.sock", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 5s
 
   beszel:
     image: henrygd/beszel:latest
@@ -85,6 +123,7 @@ services:
 
 volumes:
   postgres_data:
+  redis_data:
   beszel_data:
   beszel_agent_data:
   beszel_socket:
