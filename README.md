@@ -150,7 +150,7 @@ docker exec postgres psql -U postgres -v ON_ERROR_STOP=1 \
   -c "CREATE DATABASE glitchtip_db OWNER glitchtip;"
 ```
 
-Secrets live in the gitignored `.env` (`GLITCHTIP_SECRET_KEY`, `GLITCHTIP_DB_PASSWORD` — generate with `openssl rand -hex 32`/`16`). Mail defaults to `consolemail://` (messages print to the container log) until `GLITCHTIP_EMAIL_URL` holds a real SMTP URL (`smtp://user:pass@host:port`) matching `GLITCHTIP_DEFAULT_FROM_EMAIL`; sync with `./scripts/sync-env.sh` and `docker compose up -d glitchtip` to apply. Public self-registration is disabled (`ENABLE_USER_REGISTRATION=False`) — the first account created at the site is the admin.
+Secrets live in the gitignored `.env` (`GLITCHTIP_SECRET_KEY`, `GLITCHTIP_DB_PASSWORD` — generate with `openssl rand -hex 32`/`16`). Mail defaults to `consolemail://` (messages print to the container log) until `GLITCHTIP_EMAIL_URL` holds a real SMTP URL matching `GLITCHTIP_DEFAULT_FROM_EMAIL`; sync with `./scripts/sync-env.sh` and `docker compose up -d glitchtip` to apply. Resend (the same account/domain as portfolio-v2, `ayodeji.name.ng`): `smtp://resend:<API_KEY>@smtp.resend.com:465` with a sending-access API key for this project, and `sentry@ayodeji.name.ng` as the from address. Public self-registration is disabled (`ENABLE_USER_REGISTRATION=False`) — the first account created at the site is the admin.
 
 Public route (one manual step, like the other subdomains): Cloudflare Zero Trust → tunnel → Public Hostname `sentry.ayodeji.name.ng` → `http://127.0.0.1:8000`.
 
