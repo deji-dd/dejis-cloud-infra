@@ -24,6 +24,7 @@ All instance services run as separate, isolated containers orchestrated through 
 | `redis` | `redis:latest` | In-memory cache & key-value store | IPC only via `/var/run/redis-sockets/redis.sock` (TCP disabled, password required) |
 | `beszel` | `henrygd/beszel:latest` | Monitoring Web UI & Hub | Port `8090` |
 | `beszel-agent` | `henrygd/beszel-agent:latest` | Metrics & Docker stats collector | `network_mode: host`, communicates with hub via IPC socket |
+| `glitchtip` | `glitchtip/glitchtip:6` | Error tracking (Sentry-compatible) for all services | Loopback `127.0.0.1:8000` only; public via Cloudflare Tunnel at `sentry.ayodeji.name.ng` |
 
 ---
 
@@ -135,6 +136,25 @@ Restore a snapshot by downloading the object, decompressing it, and placing it i
    - Run `docker compose up -d` on the server (or trigger CI/CD), and the agent will immediately begin reporting metrics and Docker stats.
 
 ---
+
+## GlitchTip Setup
+
+Self-hosted error tracking at <https://sentry.ayodeji.name.ng> (clients send the Sentry protocol; GlitchTip is the self-hostable implementation). All-in-one web+worker container backed by the shared Postgres cluster over the IPC socket — no separate database container, and `glitchtip_db` is covered by the `pg_dumpall` R2 backups automatically. Valkey is disabled (`VALKEY_URL=""`), so GlitchTip uses Postgres for its task queue/cache and stays off the shared Redis carrying the sentinel queues.
+
+One-time provisioning (database/role in the shared cluster; password from `.env`):
+
+```bash
+PW=$(grep -m1 '^GLITCHTIP_DB_PASSWORD=' .env | cut -d= -f2-)
+docker exec postgres psql -U postgres -v ON_ERROR_STOP=1 \
+  -c "CREATE ROLE glitchtip LOGIN PASSWORD '$PW';" \
+  -c "CREATE DATABASE glitchtip_db OWNER glitchtip;"
+```
+
+Secrets live in the gitignored `.env` (`GLITCHTIP_SECRET_KEY`, `GLITCHTIP_DB_PASSWORD` — generate with `openssl rand -hex 32`/`16`). Mail defaults to `consolemail://` (messages print to the container log) until `GLITCHTIP_EMAIL_URL` holds a real SMTP URL (`smtp://user:pass@host:port`) matching `GLITCHTIP_DEFAULT_FROM_EMAIL`; sync with `./scripts/sync-env.sh` and `docker compose up -d glitchtip` to apply. Public self-registration is disabled (`ENABLE_USER_REGISTRATION=False`) — the first account created at the site is the admin.
+
+Public route (one manual step, like the other subdomains): Cloudflare Zero Trust → tunnel → Public Hostname `sentry.ayodeji.name.ng` → `http://127.0.0.1:8000`.
+
+Clients then use the project DSN (`https://<key>@sentry.ayodeji.name.ng/<project-id>`) — e.g. Sentinel's `SENTRY_DSN` in its `.env.production`. Retention is capped at 30 days (`GLITCHTIP_*_RETENTION_DAYS=30`) to bound disk on this host.
 
 ## Repository Structure
 

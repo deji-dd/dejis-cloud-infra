@@ -15,6 +15,9 @@ services:
     # the host and adjust:
     #   shared_buffers       ~ 25% of RAM
     #   effective_cache_size ~ 50-75% of RAM (planner hint only, allocates nothing)
+    # max_locks_per_transaction=512 is for GlitchTip's partitioned tables, which
+    # need far more locks than the default budget allows (instance-wide setting,
+    # ~24MB shared memory; harmless to the other databases on this cluster).
     command: >-
       postgres
       -c listen_addresses=''
@@ -24,6 +27,7 @@ services:
       -c maintenance_work_mem=${POSTGRES_MAINTENANCE_WORK_MEM:-128MB}
       -c random_page_cost=${POSTGRES_RANDOM_PAGE_COST:-1.1}
       -c effective_io_concurrency=${POSTGRES_EFFECTIVE_IO_CONCURRENCY:-200}
+      -c max_locks_per_transaction=512
     environment:
       POSTGRES_DB: ${POSTGRES_DB:-dejis_db}
       POSTGRES_USER: ${POSTGRES_USER:-postgres}
@@ -121,10 +125,47 @@ services:
       retries: 3
       start_period: 5s
 
+  # Error tracking (Sentry-compatible) at sentry.ayodeji.name.ng.
+  # All-in-one web+worker in one container, backed by the shared Postgres
+  # cluster over the IPC socket (dedicated glitchtip_db/role; included in the
+  # pg_dumpall R2 backups automatically). VALKEY_URL is empty on purpose:
+  # GlitchTip then uses Postgres for its task queue/cache/sessions, which is
+  # fine at this volume and keeps it off the shared Redis that carries the
+  # sentinel queues. Reached only via the Cloudflare Tunnel public hostname
+  # sentry.ayodeji.name.ng -> http://127.0.0.1:8000 (route managed in the
+  # Cloudflare dashboard, like the other subdomains), hence loopback bind.
+  glitchtip:
+    image: glitchtip/glitchtip:6
+    container_name: glitchtip
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    ports:
+      - "127.0.0.1:${GLITCHTIP_PORT:-8000}:8000"
+    volumes:
+      - /var/run/postgres-sockets:/var/run/postgresql
+      - glitchtip_uploads:/code/uploads
+    environment:
+      SERVER_ROLE: all_in_one
+      DATABASE_URL: postgres://glitchtip:${GLITCHTIP_DB_PASSWORD:?GLITCHTIP_DB_PASSWORD must be set in .env}@/glitchtip_db?host=/var/run/postgresql
+      VALKEY_URL: ""
+      SECRET_KEY: ${GLITCHTIP_SECRET_KEY:?GLITCHTIP_SECRET_KEY must be set in .env}
+      EMAIL_URL: ${GLITCHTIP_EMAIL_URL:-consolemail://}
+      DEFAULT_FROM_EMAIL: ${GLITCHTIP_DEFAULT_FROM_EMAIL:-sentry@ayodeji.name.ng}
+      GLITCHTIP_DOMAIN: https://sentry.ayodeji.name.ng
+      ALLOWED_HOSTS: sentry.ayodeji.name.ng
+      CSRF_TRUSTED_ORIGINS: https://sentry.ayodeji.name.ng
+      # First registered user is the admin; no public sign-up after that.
+      ENABLE_USER_REGISTRATION: "False"
+      GLITCHTIP_RETENTION_DAYS: "30"
+      GLITCHTIP_EVENT_RETENTION_DAYS: "30"
+
 volumes:
   postgres_data:
   redis_data:
   beszel_data:
   beszel_agent_data:
   beszel_socket:
+  glitchtip_uploads:
 
