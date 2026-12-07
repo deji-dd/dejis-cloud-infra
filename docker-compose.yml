@@ -132,7 +132,7 @@ services:
   # GlitchTip then uses Postgres for its task queue/cache/sessions, which is
   # fine at this volume and keeps it off the shared Redis that carries the
   # sentinel queues. Reached only via the Cloudflare Tunnel public hostname
-  # sentry.ayodeji.name.ng -> http://127.0.0.1:8000 (route managed in the
+  # sentry.ayodeji.name.ng -> http://127.0.0.1:3005 (route managed in the
   # Cloudflare dashboard, like the other subdomains), hence loopback bind.
   glitchtip:
     image: glitchtip/glitchtip:6
@@ -142,7 +142,7 @@ services:
       postgres:
         condition: service_healthy
     ports:
-      - "127.0.0.1:${GLITCHTIP_PORT:-8000}:8000"
+      - "127.0.0.1:${GLITCHTIP_PORT:-3005}:8000"
     volumes:
       - /var/run/postgres-sockets:/var/run/postgresql
       - glitchtip_uploads:/code/uploads

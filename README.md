@@ -24,7 +24,7 @@ All instance services run as separate, isolated containers orchestrated through 
 | `redis` | `redis:latest` | In-memory cache & key-value store | IPC only via `/var/run/redis-sockets/redis.sock` (TCP disabled, password required) |
 | `beszel` | `henrygd/beszel:latest` | Monitoring Web UI & Hub | Port `8090` |
 | `beszel-agent` | `henrygd/beszel-agent:latest` | Metrics & Docker stats collector | `network_mode: host`, communicates with hub via IPC socket |
-| `glitchtip` | `glitchtip/glitchtip:6` | Error tracking (Sentry-compatible) for all services | Loopback `127.0.0.1:8000` only; public via Cloudflare Tunnel at `sentry.ayodeji.name.ng` |
+| `glitchtip` | `glitchtip/glitchtip:6` | Error tracking (Sentry-compatible) for all services | Loopback `127.0.0.1:3005` only; public via Cloudflare Tunnel at `sentry.ayodeji.name.ng` |
 
 ---
 
@@ -152,7 +152,7 @@ docker exec postgres psql -U postgres -v ON_ERROR_STOP=1 \
 
 Secrets live in the gitignored `.env` (`GLITCHTIP_SECRET_KEY`, `GLITCHTIP_DB_PASSWORD` — generate with `openssl rand -hex 32`/`16`). Mail defaults to `consolemail://` (messages print to the container log) until `GLITCHTIP_EMAIL_URL` holds a real SMTP URL matching `GLITCHTIP_DEFAULT_FROM_EMAIL`; sync with `./scripts/sync-env.sh` and `docker compose up -d glitchtip` to apply. Resend (the same account/domain as portfolio-v2, `ayodeji.name.ng`): `smtp://resend:<API_KEY>@smtp.resend.com:465` with a sending-access API key for this project, and `sentry@ayodeji.name.ng` as the from address. Public self-registration is disabled (`ENABLE_USER_REGISTRATION=False`) — the first account created at the site is the admin.
 
-Public route (one manual step, like the other subdomains): Cloudflare Zero Trust → tunnel → Public Hostname `sentry.ayodeji.name.ng` → `http://127.0.0.1:8000`.
+Public route (one manual step, like the other subdomains): Cloudflare Zero Trust → tunnel → Public Hostname `sentry.ayodeji.name.ng` → `http://127.0.0.1:3005`.
 
 Clients then use the project DSN (`https://<key>@sentry.ayodeji.name.ng/<project-id>`) — e.g. Sentinel's `SENTRY_DSN` in its `.env.production`. Retention is capped at 30 days (`GLITCHTIP_*_RETENTION_DAYS=30`) to bound disk on this host.
 
