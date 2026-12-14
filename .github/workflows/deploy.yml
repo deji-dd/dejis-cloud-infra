@@ -104,6 +104,21 @@ jobs:
           ssh -o StrictHostKeyChecking=no ${SERVER_USER}@${SERVER_HOST} \
             "cd ${DEPLOY_DIR} && docker compose up -d --remove-orphans"
 
+      # shared_preload_libraries only loads the module; the extension still has
+      # to exist per database before its views work. Idempotent, so it runs on
+      # every deploy and covers databases created later.
+      - name: Enable pg_stat_statements in Every Database
+        run: |
+          ssh -o StrictHostKeyChecking=no ${SERVER_USER}@${SERVER_HOST} "bash -s" << 'EOF'
+            set -euo pipefail
+            cd /opt/dejis-cloud-infra
+            databases=$(docker compose exec -T postgres psql -U postgres -tAc "select datname from pg_database where datistemplate = false and datname <> 'postgres'")
+            for db in $databases; do
+              echo "==> pg_stat_statements in $db"
+              docker compose exec -T postgres psql -U postgres -d "$db" -c "CREATE EXTENSION IF NOT EXISTS pg_stat_statements;"
+            done
+          EOF
+
       - name: Verify Container Status
         run: |
           ssh -o StrictHostKeyChecking=no ${SERVER_USER}@${SERVER_HOST} \
