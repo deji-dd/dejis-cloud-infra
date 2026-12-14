@@ -112,6 +112,14 @@ jobs:
           ssh -o StrictHostKeyChecking=no ${SERVER_USER}@${SERVER_HOST} "bash -s" << 'EOF'
             set -euo pipefail
             cd /opt/dejis-cloud-infra
+            # `docker compose up -d` returns as soon as the container is
+            # created, not when Postgres accepts connections -- an immediate
+            # psql here raced the restart and failed the whole deploy step.
+            for _ in $(seq 1 60); do
+              docker compose exec -T postgres pg_isready -U postgres -q && break
+              sleep 2
+            done
+            docker compose exec -T postgres pg_isready -U postgres
             databases=$(docker compose exec -T postgres psql -U postgres -tAc "select datname from pg_database where datistemplate = false and datname <> 'postgres'")
             for db in $databases; do
               echo "==> pg_stat_statements in $db"
