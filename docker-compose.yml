@@ -161,6 +161,15 @@ services:
       ENABLE_USER_REGISTRATION: "False"
       GLITCHTIP_RETENTION_DAYS: "30"
       GLITCHTIP_EVENT_RETENTION_DAYS: "30"
+    healthcheck:
+      # The image is python:3.x-slim (no curl/wget), so use the stdlib.
+      # /_health/ returns "ok" without touching the DB; the Host header must
+      # match ALLOWED_HOSTS or Django rejects the request with 400.
+      test: ["CMD", "python", "-c", "import urllib.request as u; u.urlopen(u.Request('http://127.0.0.1:8000/_health/', headers={'Host': 'sentry.ayodeji.name.ng'}), timeout=3)"]
+      interval: 60s
+      timeout: 5s
+      retries: 3
+      start_period: 90s
 
 volumes:
   postgres_data:
