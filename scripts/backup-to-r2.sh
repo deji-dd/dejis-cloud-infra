@@ -183,7 +183,10 @@ trap on_exit EXIT
 if ! command -v rclone >/dev/null 2>&1; then
   fail "rclone not found in PATH" "==> ERROR: rclone not found in PATH. Aborting."
 fi
-RCLONE_VER="$(rclone version 2>/dev/null | head -1 | awk '{print $2}' | tr -d 'v')"
+# awk must consume the whole version output: piping it to `head -1` closes the
+# pipe early and `set -o pipefail` turns rclone's SIGPIPE into a random
+# preflight failure.
+RCLONE_VER="$(rclone version 2>/dev/null | awk 'NR==1 {print $2}' | tr -d 'v')"
 RCLONE_MAJOR="${RCLONE_VER%%.*}"
 RCLONE_MINOR="$(echo "${RCLONE_VER}" | cut -d. -f2)"
 if [ "${RCLONE_MAJOR:-0}" -lt 1 ] 2>/dev/null || \
@@ -286,7 +289,7 @@ rclone copyto "${LOCAL_MD5_FILE}" "${R2_PARTIAL}" "${RCLONE_OPTS[@]}" -v 2>&1 | 
 # ------------------------------------------------- 4. verify, then promote
 BACKUP_STAGE="postgres: verify"
 REMOTE_MD5="$(rclone lsjson "${R2_PARTIAL}" --hash 2>/dev/null \
-  | grep -o '"md5":"[a-f0-9]*"' | head -1 | cut -d'"' -f4)"
+  | awk 'match($0, /"md5":"[a-f0-9]*"/) && !md5 { md5=substr($0, RSTART+7, RLENGTH-8) } END { if (md5) print md5 }')"
 REMOTE_SIZE="$(rclone lsl "${R2_PARTIAL}" 2>/dev/null | awk '{print $1}')"
 
 if [ "${REMOTE_MD5}" = "${LOCAL_MD5}" ]; then
@@ -415,7 +418,7 @@ backup_redis() {
 
   BACKUP_STAGE="redis: verify"
   remote_md5="$(rclone lsjson "${REDIS_R2_PARTIAL}" --hash 2>/dev/null \
-    | grep -o '"md5":"[a-f0-9]*"' | head -1 | cut -d'"' -f4)"
+    | awk 'match($0, /"md5":"[a-f0-9]*"/) && !md5 { md5=substr($0, RSTART+7, RLENGTH-8) } END { if (md5) print md5 }')"
   remote_size="$(rclone lsl "${REDIS_R2_PARTIAL}" 2>/dev/null | awk '{print $1}')"
 
   if [ "${remote_md5}" = "${local_md5}" ]; then
