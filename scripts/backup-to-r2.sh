@@ -49,6 +49,9 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" 2>/dev/null && pwd || pwd)"
 REPO_DIR="$(cd "${SCRIPT_DIR}/.." 2>/dev/null && pwd || pwd)"
 
+# shellcheck source=scripts/lib/backup-common.sh
+source "${SCRIPT_DIR}/lib/backup-common.sh"
+
 # Load .env if present
 if [ -f "${REPO_DIR}/.env" ]; then
   set -a
@@ -117,39 +120,11 @@ DISCORD_WEBHOOK_URL="${DISCORD_WEBHOOK_URL:-}"
 BACKUP_STAGE="preflight"
 FAILURE_REASON=""
 REBASELINED=0
-REDIS_RESULT=""
+PG_PREV_SIZE=""
+REDIS_SIZE=""
+REDIS_SKIPPED=0
 
 cleanup() { rm -rf "${STAGING}"; }
-
-# Post a message to Discord. Alerts are best-effort: a missing/broken webhook
-# must never change the outcome of the backup itself, and the URL must never
-# be echoed into the cron log.
-notify_discord() {
-  local content="$1"
-  if [ -z "${DISCORD_WEBHOOK_URL}" ]; then
-    echo "==> Discord notification skipped (DISCORD_WEBHOOK_URL not set)."
-    return 0
-  fi
-  if ! command -v curl >/dev/null 2>&1; then
-    echo "==> WARNING: curl not found; Discord notification skipped." >&2
-    return 0
-  fi
-  content="${content:0:1800}"
-  local escaped="${content//\\/\\\\}"
-  escaped="${escaped//\"/\\\"}"
-  escaped="${escaped//$'\r'/}"
-  escaped="${escaped//$'\n'/\\n}"
-  escaped="${escaped//$'\t'/\\t}"
-  local payload="{\"username\":\"dejis-cloud backup\",\"content\":\"${escaped}\"}"
-  local status
-  status="$(curl -sS -o /dev/null -w '%{http_code}' --max-time 20 \
-    -H 'Content-Type: application/json' -d "${payload}" \
-    "${DISCORD_WEBHOOK_URL}" 2>/dev/null || true)"
-  case "${status}" in
-    200|204) echo "==> Discord notification sent (${status})." ;;
-    *) echo "==> WARNING: Discord notification failed (HTTP ${status:-?})." >&2 ;;
-  esac
-}
 
 fail() {
   FAILURE_REASON="$1"
@@ -162,18 +137,40 @@ on_exit() {
   local rc=$?
   cleanup
   if [ "${rc}" -ne 0 ]; then
-    local msg
-    msg="$(printf '🚨 **Backup FAILED** on %s (exit %s)\nStage: %s' \
-      "$(hostname)" "${rc}" "${BACKUP_STAGE}")"
-    [ -n "${FAILURE_REASON}" ] && msg="${msg}"$'\n'"Reason: ${FAILURE_REASON}"
-    msg="${msg}"$'\n'"Log: /var/log/db-backup.log"
-    notify_discord "${msg}"
+    local fields=(
+      "Stage" "${BACKUP_STAGE}" true
+      "Exit code" "${rc}" true
+    )
+    if [ -n "${FAILURE_REASON}" ]; then
+      fields+=("Reason" "${FAILURE_REASON}" false)
+    fi
+    fields+=("Log" '`/var/log/db-backup.log`' false)
+    notify_discord_embed "🚨 Backup failed" "${DISCORD_COLOR_FAILURE}" \
+      "PostgreSQL cluster + Redis snapshot → R2" "${fields[@]}"
   else
-    local msg
-    msg="$(printf '✅ **Backup completed** on %s\nPostgres: %s (%s bytes)\nRedis: %s' \
-      "$(hostname)" "${R2_DAILY}" "${LOCAL_SIZE:-?}" "${REDIS_RESULT:-?}")"
-    [ "${REBASELINED}" = "1" ] && msg="${msg}"$'\n'"⚠️ Size baseline was reset for this run (--rebaseline)."
-    notify_discord "${msg}"
+    local pg_value redis_value baseline
+    pg_value="$(printf '`%s`\n%s' "$(basename "${R2_DAILY}")" "$(human_size "${LOCAL_SIZE:-}")")"
+    if [ "${REDIS_SKIPPED}" = "1" ]; then
+      redis_value="Skipped — container not running"
+    else
+      redis_value="$(printf '`%s`\n%s' "${REDIS_SNAPSHOT_FILE}" "$(human_size "${REDIS_SIZE:-}")")"
+    fi
+    if [ -n "${PG_PREV_SIZE}" ] && [ "${PG_PREV_SIZE}" -gt 0 ] 2>/dev/null; then
+      baseline="$(printf 'Postgres: %s vs %s previous' \
+        "$(human_size "${LOCAL_SIZE:-}")" "$(human_size "${PG_PREV_SIZE}")")"
+    else
+      baseline="No previous daily object — tripwire skipped"
+    fi
+    if [ "${REBASELINED}" = "1" ]; then
+      baseline="${baseline}"$'\n'"⚠️ Baseline reset for this run via \`--rebaseline\`"
+    fi
+    local fields=(
+      "Postgres dump" "${pg_value}" false
+      "Redis snapshot" "${redis_value}" false
+      "Size check" "${baseline}" false
+    )
+    notify_discord_embed "✅ Backup completed" "${DISCORD_COLOR_SUCCESS}" \
+      "PostgreSQL cluster + Redis snapshot → Cloudflare R2" "${fields[@]}"
   fi
 }
 trap on_exit EXIT
@@ -252,8 +249,8 @@ LOCAL_MD5="$(md5sum "${LOCAL_MD5_FILE}" | cut -d' ' -f1)"
 echo "==> Dump complete: ${LOCAL_SIZE} bytes, md5 ${LOCAL_MD5}"
 
 if [ "${LOCAL_SIZE}" -lt 1024 ]; then
-  fail "Postgres dump is implausibly small (${LOCAL_SIZE} bytes)" \
-    "==> ERROR: dump is implausibly small (${LOCAL_SIZE} bytes). Aborting."
+  fail "Postgres dump is implausibly small: $(human_size "${LOCAL_SIZE}")" \
+    "==> ERROR: dump is implausibly small ($(human_size "${LOCAL_SIZE}")). Aborting."
 fi
 
 # ------------------------------------------------- 2. size tripwire
@@ -261,21 +258,22 @@ fi
 # matches our dump; this proves the dump itself still looks like the last one.
 BACKUP_STAGE="postgres: size tripwire"
 PREV_SIZE="$(rclone lsl "${R2_BASE}/daily/" 2>/dev/null | sort -k2 | tail -1 | awk '{print $1}')"
+PG_PREV_SIZE="${PREV_SIZE}"
 if [ -n "${PREV_SIZE}" ] && [ "${PREV_SIZE}" -gt 0 ] 2>/dev/null; then
   if [ "${LOCAL_SIZE}" -lt $(( PREV_SIZE * 50 / 100 )) ]; then
     if [ "${REBASELINE}" = "1" ]; then
       REBASELINED=1
-      echo "==> WARNING: dump ${LOCAL_SIZE}B is <50% of previous daily (${PREV_SIZE}B);" >&2
+      echo "==> WARNING: dump $(human_size "${LOCAL_SIZE}") is <50% of previous daily $(human_size "${PREV_SIZE}");" >&2
       echo "    accepting it as the new baseline (--rebaseline). Existing backups untouched." >&2
     else
-      fail "Postgres dump ${LOCAL_SIZE}B is <50% of previous daily (${PREV_SIZE}B)" \
-        "==> ERROR: dump ${LOCAL_SIZE}B is <50% of previous daily (${PREV_SIZE}B)." \
+      fail "Postgres dump $(human_size "${LOCAL_SIZE}") is <50% of previous daily $(human_size "${PREV_SIZE}")" \
+        "==> ERROR: dump $(human_size "${LOCAL_SIZE}") is <50% of previous daily $(human_size "${PREV_SIZE}")." \
         "    Investigate before trusting this backup. Aborting; nothing pruned." \
         "    If the shrink is intentional (e.g. a large table was dropped)," \
         "    re-run once with --rebaseline after verifying the dump."
     fi
   fi
-  echo "==> Size tripwire OK (${LOCAL_SIZE}B vs ${PREV_SIZE}B previous)"
+  echo "==> Size tripwire OK ($(human_size "${LOCAL_SIZE}") vs $(human_size "${PREV_SIZE}") previous)"
 else
   echo "==> Size tripwire skipped (no previous daily object)"
 fi
@@ -297,7 +295,7 @@ elif [ -n "${REMOTE_MD5}" ] && [ -n "${REMOTE_SIZE}" ] && [ "${REMOTE_SIZE}" = "
   # Fall back to size if R2 did not surface an MD5 for this upload shape.
   echo "==> WARNING: MD5 unavailable from R2; size matches (${LOCAL_SIZE}B). Proceeding." >&2
 else
-  fail "Postgres archive verification failed for ${FILENAME}" \
+  fail "Postgres archive verification failed for ${FILENAME} (local $(human_size "${LOCAL_SIZE}"), remote $(human_size "${REMOTE_SIZE:-?}"))" \
     "==> ERROR: verification FAILED for ${FILENAME}" \
     "    local : size=${LOCAL_SIZE} md5=${LOCAL_MD5}" \
     "    remote: size=${REMOTE_SIZE:-?} md5=${REMOTE_MD5:-?}" \
@@ -367,7 +365,7 @@ backup_redis() {
   # A restarting/not-yet-deployed Redis is not a backup outage -- skip cleanly.
   if ! docker inspect -f '{{.State.Running}}' "${REDIS_CONTAINER}" 2>/dev/null | grep -q true; then
     echo "==> Redis container '${REDIS_CONTAINER}' is not running; skipping Redis backup."
-    REDIS_RESULT="skipped (container not running)"
+    REDIS_SKIPPED=1
     return 0
   fi
 
@@ -386,8 +384,8 @@ backup_redis() {
   echo "==> Snapshot complete: ${local_size} bytes, md5 ${local_md5}"
 
   if [ "${local_size}" -lt 1024 ]; then
-    FAILURE_REASON="Redis snapshot is implausibly small (${local_size} bytes)"
-    echo "==> ERROR: Redis snapshot is implausibly small (${local_size} bytes). Aborting." >&2
+    FAILURE_REASON="Redis snapshot is implausibly small: $(human_size "${local_size}")"
+    echo "==> ERROR: Redis snapshot is implausibly small ($(human_size "${local_size}")). Aborting." >&2
     return 1
   fi
 
@@ -397,16 +395,16 @@ backup_redis() {
     if [ "${local_size}" -lt $(( prev_size * 50 / 100 )) ]; then
       if [ "${REBASELINE}" = "1" ]; then
         REBASELINED=1
-        echo "==> WARNING: Redis snapshot ${local_size}B is <50% of previous (${prev_size}B);" >&2
+        echo "==> WARNING: Redis snapshot $(human_size "${local_size}") is <50% of previous $(human_size "${prev_size}");" >&2
         echo "    accepting it as the new baseline (--rebaseline)." >&2
       else
-        FAILURE_REASON="Redis snapshot ${local_size}B is <50% of previous (${prev_size}B)"
-        echo "==> ERROR: Redis snapshot ${local_size}B is <50% of previous (${prev_size}B). Aborting." >&2
+        FAILURE_REASON="Redis snapshot $(human_size "${local_size}") is <50% of previous $(human_size "${prev_size}")"
+        echo "==> ERROR: Redis snapshot $(human_size "${local_size}") is <50% of previous $(human_size "${prev_size}"). Aborting." >&2
         echo "    If the shrink is intentional, re-run once with --rebaseline after verifying." >&2
         return 1
       fi
     fi
-    echo "==> Size tripwire OK (${local_size}B vs ${prev_size}B previous)"
+    echo "==> Size tripwire OK ($(human_size "${local_size}") vs $(human_size "${prev_size}") previous)"
   else
     echo "==> Size tripwire skipped (no previous Redis snapshot)"
   fi
@@ -425,7 +423,7 @@ backup_redis() {
   elif [ -n "${remote_md5}" ] && [ -n "${remote_size}" ] && [ "${remote_size}" = "${local_size}" ]; then
     echo "==> WARNING: MD5 unavailable from R2; size matches (${local_size}B). Proceeding." >&2
   else
-    FAILURE_REASON="Redis snapshot verification failed for ${REDIS_SNAPSHOT_FILE}"
+    FAILURE_REASON="Redis snapshot verification failed for ${REDIS_SNAPSHOT_FILE} (local $(human_size "${local_size}"), remote $(human_size "${remote_size:-?}"))"
     echo "==> ERROR: verification FAILED for ${REDIS_SNAPSHOT_FILE}" >&2
     echo "    local : size=${local_size} md5=${local_md5}" >&2
     echo "    remote: size=${remote_size:-?} md5=${remote_md5:-?}" >&2
@@ -436,7 +434,7 @@ backup_redis() {
 
   rclone moveto "${REDIS_R2_PARTIAL}" "${REDIS_R2_DAILY}" "${RCLONE_OPTS[@]}" 2>&1 | tail -2
   echo "==> Promoted to redis/daily/${REDIS_SNAPSHOT_FILE}"
-  REDIS_RESULT="redis/daily/${REDIS_SNAPSHOT_FILE} (${local_size} bytes)"
+  REDIS_SIZE="${local_size}"
 
   # Same locked-object semantics as the postgres weekly/monthly promotion.
   if [ "${DOW}" = "1" ] || [ "${FORCE_WEEKLY:-0}" = "1" ]; then

@@ -116,9 +116,27 @@ bash /opt/dejis-cloud-infra/scripts/backup-to-r2.sh --rebaseline
 
 That run uploads and verifies the smaller archive as usual; once promoted it becomes the newest daily object, so subsequent scheduled runs compare against it. The flag is a one-off CLI argument — do **not** put it in cron or `.env`. It applies to both the Postgres and Redis tripwires for that run.
 
+#### Hourly Sentinel capital money-state backup
+
+The nightly cluster dump covers everything, but only once a day. `scripts/backup-capital-ledger-to-r2.sh` adds an hourly table-subset dump of the fund's "who owns what, and why" state to `capital-ledger/hourly/` in the same R2 bucket, with its own retention (default `R2_KEEP_LEDGER_HOURLY=720`, i.e. ~30 days) and the same MD5-verified `.partial` → promote → prune flow and size tripwire. Cron runs it at five minutes past each hour:
+
+```cron
+5 * * * * bash /opt/dejis-cloud-infra/scripts/backup-capital-ledger-to-r2.sh >> /var/log/capital-ledger-backup.log 2>&1
+```
+
+Tables in the subset: `capital_books`, `capital_book_configs`, `capital_investors`, `capital_investor_contacts`, `capital_investments`, `capital_transactions`, `capital_positions`, `capital_orders`, `capital_fills`, `capital_order_outcomes`, `capital_payout_obligations`, `capital_withdrawal_requests`, `capital_withdrawal_quotes`, `capital_payment_intents`, `capital_reconciliation_issues`, `capital_audit_log`, `capital_access`, `capital_alert_subscriptions`, `capital_alert_delivery`, plus the `worker_state` rows whose `worker_id` starts with `capital:` (engine/payment/reconciliation cursors and alert cooldowns). `worker_state` data is filtered in the `pg_dump` stream so schema and data come from one consistent snapshot and other workers' state is excluded. The script refuses a dump that is missing a table's `COPY` block or has no `capital:*` worker rows.
+
+If the intentional ledger shrink needs accepting, verify the dump and run the script once with `--rebaseline`, exactly like the main backup:
+
+```bash
+bash /opt/dejis-cloud-infra/scripts/backup-capital-ledger-to-r2.sh --rebaseline
+```
+
 #### Backup alerts
 
-Set `DISCORD_WEBHOOK_URL` in the gitignored `.env` and run `./scripts/sync-env.sh` to make it available on the host. Every run then posts a Discord message on completion (archive names/sizes) or failure (the stage that failed, exit code, and reason), including failures caught by `set -e` such as a dropped database connection. Alerting is best-effort: a missing webhook, network error, or non-2xx response only logs a warning and never changes the backup's exit status. The webhook URL itself is never printed. If the variable is unset, the script logs that notifications were skipped.
+Set `DISCORD_WEBHOOK_URL` in the gitignored `.env` and run `./scripts/sync-env.sh` to make it available on the host. Both backup scripts post Discord **embeds** (shared helpers in `scripts/lib/backup-common.sh`): green on completion with archive names, row counts, and a size-check field; red on failure with the stage that failed, exit code, and reason (including failures caught by `set -e` such as a dropped database connection). Sizes are rendered both as comma-separated bytes and scaled binary units, e.g. `124.17 MiB (130,204,917 bytes)`. Embeds need `jq` on the host (installed) plus `curl`.
+
+The nightly cluster backup alerts on every success and failure. The hourly capital-ledger backup alerts on every failure and posts its success embed only on the first successful run of each UTC day (detected by counting today's promoted archive names in the hourly prefix), so one success lands per day instead of 24 and a failed first run still gets confirmed by the next success. Alerting is best-effort: a missing webhook, `jq`/`curl`, network error, or non-2xx response only logs a warning and never changes the backup's exit status. The webhook URL itself is never printed. If the variable is unset, the script logs that notifications were skipped.
 
 Restore a snapshot by downloading the object, decompressing it, and placing it in the `redis_data` volume as `dump.rdb` before starting Redis (with AOF enabled, the AOF will take precedence — remove/rename `appendonlydir` if restoring a standalone RDB).
 
@@ -177,10 +195,11 @@ Clients then use the project DSN (`https://<key>@sentry.ayodeji.name.ng/<project
 │   └── deploy.yml         # CI/CD deployment pipeline via Tailscale SSH
 ├── scripts/
 │   ├── backup-to-r2.sh    # Postgres + Redis backups -> Cloudflare R2, MD5-verified, GFS rotation
+│   ├── backup-capital-ledger-to-r2.sh  # Hourly capital money-state table subset -> R2
+│   ├── lib/backup-common.sh  # Shared human-size formatting + Discord embed alerts
 │   └── sync-env.sh        # Secure local-to-server .env sync script
 ├── systemd/tmpfiles.d/
 │   └── dejis-cloud-sockets.conf  # Recreate Postgres/Redis socket dirs at boot
 ├── docker-compose.yml     # Multi-container service definitions (Postgres, Redis, Beszel)
 └── .gitignore
 ```
-
