@@ -90,42 +90,126 @@ R2_PARTIAL="${R2_DAILY}.partial"
 RCLONE_OPTS=(--s3-no-check-bucket)
 R2_OK=0
 
+# ------------------------------------------------------------- CLI + alerts
+# Usage: backup-to-r2.sh [--rebaseline]
+#
+#   --rebaseline  Accept a dump smaller than 50% of the previous daily object
+#                 as the new size baseline. Only use after confirming the drop
+#                 is intentional (e.g. a large table was dropped on purpose).
+REBASELINE=0
+for arg in "$@"; do
+  case "${arg}" in
+    --rebaseline) REBASELINE=1 ;;
+    -h|--help)
+      echo "Usage: backup-to-r2.sh [--rebaseline]"
+      echo "  --rebaseline  accept a smaller-than-usual dump as the new baseline"
+      exit 0
+      ;;
+    *)
+      echo "Unknown argument: ${arg}" >&2
+      echo "Usage: backup-to-r2.sh [--rebaseline]" >&2
+      exit 2
+      ;;
+  esac
+done
+
+DISCORD_WEBHOOK_URL="${DISCORD_WEBHOOK_URL:-}"
+BACKUP_STAGE="preflight"
+FAILURE_REASON=""
+REBASELINED=0
+REDIS_RESULT=""
+
+cleanup() { rm -rf "${STAGING}"; }
+
+# Post a message to Discord. Alerts are best-effort: a missing/broken webhook
+# must never change the outcome of the backup itself, and the URL must never
+# be echoed into the cron log.
+notify_discord() {
+  local content="$1"
+  if [ -z "${DISCORD_WEBHOOK_URL}" ]; then
+    echo "==> Discord notification skipped (DISCORD_WEBHOOK_URL not set)."
+    return 0
+  fi
+  if ! command -v curl >/dev/null 2>&1; then
+    echo "==> WARNING: curl not found; Discord notification skipped." >&2
+    return 0
+  fi
+  content="${content:0:1800}"
+  local escaped="${content//\\/\\\\}"
+  escaped="${escaped//\"/\\\"}"
+  escaped="${escaped//$'\r'/}"
+  escaped="${escaped//$'\n'/\\n}"
+  escaped="${escaped//$'\t'/\\t}"
+  local payload="{\"username\":\"dejis-cloud backup\",\"content\":\"${escaped}\"}"
+  local status
+  status="$(curl -sS -o /dev/null -w '%{http_code}' --max-time 20 \
+    -H 'Content-Type: application/json' -d "${payload}" \
+    "${DISCORD_WEBHOOK_URL}" 2>/dev/null || true)"
+  case "${status}" in
+    200|204) echo "==> Discord notification sent (${status})." ;;
+    *) echo "==> WARNING: Discord notification failed (HTTP ${status:-?})." >&2 ;;
+  esac
+}
+
+fail() {
+  FAILURE_REASON="$1"
+  shift
+  printf '%s\n' "$@" >&2
+  exit 1
+}
+
+on_exit() {
+  local rc=$?
+  cleanup
+  if [ "${rc}" -ne 0 ]; then
+    local msg
+    msg="$(printf '🚨 **Backup FAILED** on %s (exit %s)\nStage: %s' \
+      "$(hostname)" "${rc}" "${BACKUP_STAGE}")"
+    [ -n "${FAILURE_REASON}" ] && msg="${msg}"$'\n'"Reason: ${FAILURE_REASON}"
+    msg="${msg}"$'\n'"Log: /var/log/db-backup.log"
+    notify_discord "${msg}"
+  else
+    local msg
+    msg="$(printf '✅ **Backup completed** on %s\nPostgres: %s (%s bytes)\nRedis: %s' \
+      "$(hostname)" "${R2_DAILY}" "${LOCAL_SIZE:-?}" "${REDIS_RESULT:-?}")"
+    [ "${REBASELINED}" = "1" ] && msg="${msg}"$'\n'"⚠️ Size baseline was reset for this run (--rebaseline)."
+    notify_discord "${msg}"
+  fi
+}
+trap on_exit EXIT
+
 # ---------------------------------------------------------------- preflight
 # rclone must be new enough to UPLOAD to R2. Verified empirically: 1.60.1 can
 # read/list the bucket fine but every write fails with "501 NotImplemented".
 # That is the dangerous shape of failure -- reads work, so the remote looks
 # healthy while backups silently never land. Fail loudly instead.
 if ! command -v rclone >/dev/null 2>&1; then
-  echo "==> ERROR: rclone not found in PATH. Aborting." >&2
-  exit 1
+  fail "rclone not found in PATH" "==> ERROR: rclone not found in PATH. Aborting."
 fi
 RCLONE_VER="$(rclone version 2>/dev/null | head -1 | awk '{print $2}' | tr -d 'v')"
 RCLONE_MAJOR="${RCLONE_VER%%.*}"
 RCLONE_MINOR="$(echo "${RCLONE_VER}" | cut -d. -f2)"
 if [ "${RCLONE_MAJOR:-0}" -lt 1 ] 2>/dev/null || \
    { [ "${RCLONE_MAJOR:-0}" -eq 1 ] && [ "${RCLONE_MINOR:-0}" -lt 70 ]; } 2>/dev/null; then
-  echo "==> ERROR: rclone ${RCLONE_VER} is too old to upload to R2 (needs >= 1.70)." >&2
-  echo "    rclone 1.60.x (the Ubuntu apt build) reads fine but fails every write" >&2
-  echo "    with '501 NotImplemented'. Reinstall from https://rclone.org/install.sh" >&2
-  echo "    and remove the apt build so it cannot shadow the good one:" >&2
-  echo "        apt-get remove -y rclone && curl https://rclone.org/install.sh | bash" >&2
-  echo "    Nothing was dumped or uploaded; existing backups untouched." >&2
-  exit 1
+  fail "rclone ${RCLONE_VER} is too old (needs >= 1.70)" \
+    "==> ERROR: rclone ${RCLONE_VER} is too old to upload to R2 (needs >= 1.70)." \
+    "    rclone 1.60.x (the Ubuntu apt build) reads fine but fails every write" \
+    "    with '501 NotImplemented'. Reinstall from https://rclone.org/install.sh" \
+    "    and remove the apt build so it cannot shadow the good one:" \
+    "        apt-get remove -y rclone && curl https://rclone.org/install.sh | bash" \
+    "    Nothing was dumped or uploaded; existing backups untouched."
 fi
 # A bucket-scoped token can list a named bucket but must never be asked to
 # enumerate buckets, and its config must not carry a /bucket suffix on endpoint.
 R2_ENDPOINT="$(rclone config show "${R2_REMOTE}" 2>/dev/null | awk -F'= ' '/^endpoint/{print $2}')"
 case "${R2_ENDPOINT}" in
   */"${R2_BUCKET}"*)
-    echo "==> ERROR: rclone remote '${R2_REMOTE}' endpoint includes the bucket:" >&2
-    echo "    ${R2_ENDPOINT}" >&2
-    echo "    It must be just https://<ACCOUNT_ID>.r2.cloudflarestorage.com" >&2
-    exit 1
+    fail "rclone remote '${R2_REMOTE}' endpoint includes the bucket" \
+      "==> ERROR: rclone remote '${R2_REMOTE}' endpoint includes the bucket:" \
+      "    ${R2_ENDPOINT}" \
+      "    It must be just https://<ACCOUNT_ID>.r2.cloudflarestorage.com"
     ;;
 esac
-
-cleanup() { rm -rf "${STAGING}"; }
-trap cleanup EXIT
 
 # ------------------------------------------------------------------ helpers
 # Keep the N most recent objects under a prefix, delete the rest.
@@ -157,6 +241,7 @@ echo "=================================================="
 # We stage the dump locally rather than streaming to a pipe: it lets us compute
 # the MD5 needed for remote verification, and prod has ample disk. The file is
 # removed on exit by the EXIT trap.
+BACKUP_STAGE="postgres: dump"
 LOCAL_MD5_FILE="${STAGING}/${FILENAME}"
 echo "==> Dumping full cluster (pg_dumpall) + compressing..."
 docker exec -e PGPASSWORD="${POSTGRES_PASSWORD:-}" "${CONTAINER_NAME}" \
@@ -167,19 +252,28 @@ LOCAL_MD5="$(md5sum "${LOCAL_MD5_FILE}" | cut -d' ' -f1)"
 echo "==> Dump complete: ${LOCAL_SIZE} bytes, md5 ${LOCAL_MD5}"
 
 if [ "${LOCAL_SIZE}" -lt 1024 ]; then
-  echo "==> ERROR: dump is implausibly small (${LOCAL_SIZE} bytes). Aborting." >&2
-  exit 1
+  fail "Postgres dump is implausibly small (${LOCAL_SIZE} bytes)" \
+    "==> ERROR: dump is implausibly small (${LOCAL_SIZE} bytes). Aborting."
 fi
 
 # ------------------------------------------------- 2. size tripwire
 # Compare against the newest existing daily object. MD5 below proves the upload
 # matches our dump; this proves the dump itself still looks like the last one.
+BACKUP_STAGE="postgres: size tripwire"
 PREV_SIZE="$(rclone lsl "${R2_BASE}/daily/" 2>/dev/null | sort -k2 | tail -1 | awk '{print $1}')"
 if [ -n "${PREV_SIZE}" ] && [ "${PREV_SIZE}" -gt 0 ] 2>/dev/null; then
   if [ "${LOCAL_SIZE}" -lt $(( PREV_SIZE * 50 / 100 )) ]; then
-    echo "==> ERROR: dump ${LOCAL_SIZE}B is <50% of previous daily (${PREV_SIZE}B)." >&2
-    echo "    Investigate before trusting this backup. Aborting; nothing pruned." >&2
-    exit 1
+    if [ "${REBASELINE}" = "1" ]; then
+      REBASELINED=1
+      echo "==> WARNING: dump ${LOCAL_SIZE}B is <50% of previous daily (${PREV_SIZE}B);" >&2
+      echo "    accepting it as the new baseline (--rebaseline). Existing backups untouched." >&2
+    else
+      fail "Postgres dump ${LOCAL_SIZE}B is <50% of previous daily (${PREV_SIZE}B)" \
+        "==> ERROR: dump ${LOCAL_SIZE}B is <50% of previous daily (${PREV_SIZE}B)." \
+        "    Investigate before trusting this backup. Aborting; nothing pruned." \
+        "    If the shrink is intentional (e.g. a large table was dropped)," \
+        "    re-run once with --rebaseline after verifying the dump."
+    fi
   fi
   echo "==> Size tripwire OK (${LOCAL_SIZE}B vs ${PREV_SIZE}B previous)"
 else
@@ -187,10 +281,12 @@ else
 fi
 
 # ------------------------------------------------- 3. upload
+BACKUP_STAGE="postgres: upload"
 echo "==> Uploading to R2..."
 rclone copyto "${LOCAL_MD5_FILE}" "${R2_PARTIAL}" "${RCLONE_OPTS[@]}" -v 2>&1 | tail -3
 
 # ------------------------------------------------- 4. verify, then promote
+BACKUP_STAGE="postgres: verify"
 REMOTE_MD5="$(rclone lsjson "${R2_PARTIAL}" --hash 2>/dev/null \
   | grep -o '"md5":"[a-f0-9]*"' | head -1 | cut -d'"' -f4)"
 REMOTE_SIZE="$(rclone lsl "${R2_PARTIAL}" 2>/dev/null | awk '{print $1}')"
@@ -201,12 +297,12 @@ elif [ -n "${REMOTE_MD5}" ] && [ -n "${REMOTE_SIZE}" ] && [ "${REMOTE_SIZE}" = "
   # Fall back to size if R2 did not surface an MD5 for this upload shape.
   echo "==> WARNING: MD5 unavailable from R2; size matches (${LOCAL_SIZE}B). Proceeding." >&2
 else
-  echo "==> ERROR: verification FAILED for ${FILENAME}" >&2
-  echo "    local : size=${LOCAL_SIZE} md5=${LOCAL_MD5}" >&2
-  echo "    remote: size=${REMOTE_SIZE:-?} md5=${REMOTE_MD5:-?}" >&2
-  echo "    Corrupt object left at ${R2_PARTIAL} for inspection." >&2
-  echo "    Existing backups NOT touched. Nothing pruned." >&2
-  exit 1
+  fail "Postgres archive verification failed for ${FILENAME}" \
+    "==> ERROR: verification FAILED for ${FILENAME}" \
+    "    local : size=${LOCAL_SIZE} md5=${LOCAL_MD5}" \
+    "    remote: size=${REMOTE_SIZE:-?} md5=${REMOTE_MD5:-?}" \
+    "    Corrupt object left at ${R2_PARTIAL} for inspection." \
+    "    Existing backups NOT touched. Nothing pruned."
 fi
 
 rclone moveto "${R2_PARTIAL}" "${R2_DAILY}" "${RCLONE_OPTS[@]}" 2>&1 | tail -2
@@ -235,15 +331,18 @@ promote_if_absent() {
 }
 
 if [ "${DOW}" = "1" ] || [ "${FORCE_WEEKLY:-0}" = "1" ]; then
+  BACKUP_STAGE="postgres: promote weekly"
   R2_PROMOTE_TARGET="${R2_WEEKLY}"
   promote_if_absent weekly
 fi
 if [ "${DOM}" = "01" ] || [ "${FORCE_MONTHLY:-0}" = "1" ]; then
+  BACKUP_STAGE="postgres: promote monthly"
   R2_PROMOTE_TARGET="${R2_MONTHLY}"
   promote_if_absent monthly
 fi
 
 # ------------------------------------------------- 6. prune (only after verify)
+BACKUP_STAGE="postgres: GFS rotation"
 echo "==> Rotating (GFS)..."
 r2_prune daily   "${KEEP_DAILY}"
 r2_prune weekly  "${KEEP_WEEKLY}"
@@ -262,11 +361,13 @@ REDIS_R2_MONTHLY="${R2_BASE}/redis/monthly/$(date +'%Y-%m').rdb.gz"
 REDIS_R2_PARTIAL="${REDIS_R2_DAILY}.partial"
 
 backup_redis() {
+  BACKUP_STAGE="redis: snapshot"
   echo "==> Redis snapshot -> R2 (${REDIS_R2_DAILY})"
 
   # A restarting/not-yet-deployed Redis is not a backup outage -- skip cleanly.
   if ! docker inspect -f '{{.State.Running}}' "${REDIS_CONTAINER}" 2>/dev/null | grep -q true; then
     echo "==> Redis container '${REDIS_CONTAINER}' is not running; skipping Redis backup."
+    REDIS_RESULT="skipped (container not running)"
     return 0
   fi
 
@@ -285,24 +386,36 @@ backup_redis() {
   echo "==> Snapshot complete: ${local_size} bytes, md5 ${local_md5}"
 
   if [ "${local_size}" -lt 1024 ]; then
+    FAILURE_REASON="Redis snapshot is implausibly small (${local_size} bytes)"
     echo "==> ERROR: Redis snapshot is implausibly small (${local_size} bytes). Aborting." >&2
     return 1
   fi
 
+  BACKUP_STAGE="redis: size tripwire"
   prev_size="$(rclone lsl "${R2_BASE}/redis/daily/" 2>/dev/null | sort -k2 | tail -1 | awk '{print $1}')"
   if [ -n "${prev_size}" ] && [ "${prev_size}" -gt 0 ] 2>/dev/null; then
     if [ "${local_size}" -lt $(( prev_size * 50 / 100 )) ]; then
-      echo "==> ERROR: Redis snapshot ${local_size}B is <50% of previous (${prev_size}B). Aborting." >&2
-      return 1
+      if [ "${REBASELINE}" = "1" ]; then
+        REBASELINED=1
+        echo "==> WARNING: Redis snapshot ${local_size}B is <50% of previous (${prev_size}B);" >&2
+        echo "    accepting it as the new baseline (--rebaseline)." >&2
+      else
+        FAILURE_REASON="Redis snapshot ${local_size}B is <50% of previous (${prev_size}B)"
+        echo "==> ERROR: Redis snapshot ${local_size}B is <50% of previous (${prev_size}B). Aborting." >&2
+        echo "    If the shrink is intentional, re-run once with --rebaseline after verifying." >&2
+        return 1
+      fi
     fi
     echo "==> Size tripwire OK (${local_size}B vs ${prev_size}B previous)"
   else
     echo "==> Size tripwire skipped (no previous Redis snapshot)"
   fi
 
+  BACKUP_STAGE="redis: upload"
   echo "==> Uploading Redis snapshot to R2..."
   rclone copyto "${REDIS_STAGING_FILE}" "${REDIS_R2_PARTIAL}" "${RCLONE_OPTS[@]}" -v 2>&1 | tail -3
 
+  BACKUP_STAGE="redis: verify"
   remote_md5="$(rclone lsjson "${REDIS_R2_PARTIAL}" --hash 2>/dev/null \
     | grep -o '"md5":"[a-f0-9]*"' | head -1 | cut -d'"' -f4)"
   remote_size="$(rclone lsl "${REDIS_R2_PARTIAL}" 2>/dev/null | awk '{print $1}')"
@@ -312,6 +425,7 @@ backup_redis() {
   elif [ -n "${remote_md5}" ] && [ -n "${remote_size}" ] && [ "${remote_size}" = "${local_size}" ]; then
     echo "==> WARNING: MD5 unavailable from R2; size matches (${local_size}B). Proceeding." >&2
   else
+    FAILURE_REASON="Redis snapshot verification failed for ${REDIS_SNAPSHOT_FILE}"
     echo "==> ERROR: verification FAILED for ${REDIS_SNAPSHOT_FILE}" >&2
     echo "    local : size=${local_size} md5=${local_md5}" >&2
     echo "    remote: size=${remote_size:-?} md5=${remote_md5:-?}" >&2
@@ -322,17 +436,21 @@ backup_redis() {
 
   rclone moveto "${REDIS_R2_PARTIAL}" "${REDIS_R2_DAILY}" "${RCLONE_OPTS[@]}" 2>&1 | tail -2
   echo "==> Promoted to redis/daily/${REDIS_SNAPSHOT_FILE}"
+  REDIS_RESULT="redis/daily/${REDIS_SNAPSHOT_FILE} (${local_size} bytes)"
 
   # Same locked-object semantics as the postgres weekly/monthly promotion.
   if [ "${DOW}" = "1" ] || [ "${FORCE_WEEKLY:-0}" = "1" ]; then
+    BACKUP_STAGE="redis: promote weekly"
     R2_PROMOTE_TARGET="${REDIS_R2_WEEKLY}"
     promote_if_absent redis/weekly
   fi
   if [ "${DOM}" = "01" ] || [ "${FORCE_MONTHLY:-0}" = "1" ]; then
+    BACKUP_STAGE="redis: promote monthly"
     R2_PROMOTE_TARGET="${REDIS_R2_MONTHLY}"
     promote_if_absent redis/monthly
   fi
 
+  BACKUP_STAGE="redis: GFS rotation"
   echo "==> Rotating Redis GFS..."
   r2_prune redis/daily   "${KEEP_DAILY}"
   r2_prune redis/weekly  "${KEEP_WEEKLY}"

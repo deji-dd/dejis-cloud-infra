@@ -106,6 +106,20 @@ docker exec redis redis-cli -s /var/run/redis/redis.sock info memory | grep -E '
 
 `scripts/backup-to-r2.sh` now also takes a consistent Redis snapshot with `redis-cli --rdb` over the Unix socket (non-blocking), gzips it, and runs it through the same MD5 verification, `.partial` → promotion, GFS rotation and size-tripwire pipeline as the Postgres dump — under `redis/daily/`, `redis/weekly/` and `redis/monthly/` so the two services don't share retention slots. Redis is skipped cleanly if its container isn't running.
 
+#### Size tripwire and re-baselining
+
+Before uploading, the script aborts if the new Postgres dump (or Redis snapshot) is less than 50% of the size of the newest object in its `daily/` prefix. That is normally the right call — a sudden shrink can mean a broken dump. If the shrink is intentional (for example, a large table was dropped on purpose), verify the dump is what you expect, then accept it as the new baseline once:
+
+```bash
+bash /opt/dejis-cloud-infra/scripts/backup-to-r2.sh --rebaseline
+```
+
+That run uploads and verifies the smaller archive as usual; once promoted it becomes the newest daily object, so subsequent scheduled runs compare against it. The flag is a one-off CLI argument — do **not** put it in cron or `.env`. It applies to both the Postgres and Redis tripwires for that run.
+
+#### Backup alerts
+
+Set `DISCORD_WEBHOOK_URL` in the gitignored `.env` and run `./scripts/sync-env.sh` to make it available on the host. Every run then posts a Discord message on completion (archive names/sizes) or failure (the stage that failed, exit code, and reason), including failures caught by `set -e` such as a dropped database connection. Alerting is best-effort: a missing webhook, network error, or non-2xx response only logs a warning and never changes the backup's exit status. The webhook URL itself is never printed. If the variable is unset, the script logs that notifications were skipped.
+
 Restore a snapshot by downloading the object, decompressing it, and placing it in the `redis_data` volume as `dump.rdb` before starting Redis (with AOF enabled, the AOF will take precedence — remove/rename `appendonlydir` if restoring a standalone RDB).
 
 ### Socket directories survive reboots
@@ -169,5 +183,4 @@ Clients then use the project DSN (`https://<key>@sentry.ayodeji.name.ng/<project
 ├── docker-compose.yml     # Multi-container service definitions (Postgres, Redis, Beszel)
 └── .gitignore
 ```
-
 
