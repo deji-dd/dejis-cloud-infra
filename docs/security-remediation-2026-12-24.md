@@ -8,8 +8,8 @@ This records what was changed, how it was verified, and what still needs a human
 | Repo | Commit | Deploy run |
 |---|---|---|
 | dejis-cloud-infra | `78a4667` security: lock down origin ports, Postgres auth and deploy chain | [51638279536](https://github.com/deji-dd/dejis-cloud-infra/actions/runs/51638279536) ✅ |
-| sentinel-v2 | `5f829d8` security: close unauthenticated API paths and harden auth | [51638158209](https://github.com/deji-dd/sentinel-v2/actions/runs/51638158209) ✅ |
-| bufferflow | `7d28710` security: enforce API auth and lock down control plane | [51636649697](https://github.com/deji-dd/bufferflow/actions/runs/51636649697) ✅ |
+| sentinel-v2 | `14230e8` (history rewritten; includes security + Swagger removal) | [51643657867](https://github.com/deji-dd/sentinel-v2/actions/runs/51643657867) ✅ |
+| bufferflow | `7d28710` security + `752cf07` Vite 8.3.7 | [51636649697](https://github.com/deji-dd/bufferflow/actions/runs/51636649697) ✅ · [51643720803](https://github.com/deji-dd/bufferflow/actions/runs/51643720803) ✅ |
 | sequent | `39dd731` security: require token auth for API and WebSocket | [51636668175](https://github.com/deji-dd/sequent/actions/runs/51636668175) ✅ |
 
 All four deploys completed successfully. Sentinel CI also passed its full
@@ -138,40 +138,59 @@ sessions deleted). Old target-finder `satf_` tokens are rejected; re-enrol.
 Bufferflow URLs with `?token=` no longer work; refresh the app. Sequent now
 asks for its token. Swagger is 404 in prod unless `SWAGGER_ENABLED=true`.
 
+## Cleanup performed after the first report
+
+- **Sentinel history rewritten** with `git filter-repo` and force-pushed. The
+  old DB password no longer appears in any reachable commit (verified across
+  all history); local reflogs/objects were pruned. The old `5f829d8` SHA is
+  gone from `main`; GitHub may retain unreachable objects by direct SHA until
+  its GC — the old password is invalid regardless.
+- **Swagger fully removed** — plugin, dependency, domain-filter middleware,
+  tests and startup log deleted; `14230e8` deployed. `/swagger` and
+  `/swagger/json` now return 404 at origin and through Cloudflare.
+- **Bufferflow Vite upgraded** 8.2.2 → 8.3.7; `bun typecheck`, `fmt`, 63 tests
+  and build passed. **Dependabot open alerts: 0**.
+- **Bufferflow DB password rotated** and local/server env updated; container
+  healthy and token-authenticated config returns 200.
+- **Shared Redis password rotated** in both the infra and Sentinel env files;
+  Redis and Sentinel recreated with the new value; `redis-cli` PING → PONG,
+  API health 200, no NOAUTH/WRONGPASS logs.
+- **9 stale root sessions terminated** (`who` now empty); 5 R2 `rclone` history
+  lines removed from `/root/.bash_history`.
+- **All services are on immutable image tags** (`sentinel sha-14230e8`,
+  `bufferflow sha-752cf07`, `sequent sha-39dd731`); the current tags are also
+  pinned in the server env files so a manual `docker compose up` does not roll
+  back to a stale local `:latest`. (After a future deploy, use the workflow or
+  the new tag explicitly.)
+- `production` GitHub Environments now have required reviewer `deji-dd` and
+  main-only deployment policy. Both cleanup deploys were approved through that
+  gate.
+
 ## Still needs a human
 
-1. **Rotate the R2 API token now** (you said you'd do this in Cloudflare).
-   Create a new R2 token scoped to the bucket (Object Read & Write), then on
-   `dejis-cloud` update the `r2` rclone remote (`rclone config update r2`),
-   verify with `rclone lsd r2:`, and delete the old token. Remove the four
-   `rclone config create/update r2` lines from `/root/.bash_history`. Old key
-   material is still valid until this is done.
-2. **Cloudflare Access** (you said you'd do this). Put self-hosted Access apps
-   in front of the admin hostnames: `cloud.ayodeji.name.ng`,
-   `dashboard.blasted-labs.tech`, `swagger.ayodeji.name.ng`,
-   `bull.ayodeji.name.ng`, `bufferflow.ayodeji.name.ng`,
-   `sequent.ayodeji.name.ng`, `sentry.ayodeji.name.ng` (and any other
-   dashboard host). Do **not** put interactive Access in front of machine
-   API hostnames (`api.blasted-labs.tech`, `api.ayodeji.name.ng`) unless
-   clients use service tokens. Loopback binding means Access is now a second
-   layer, not the only one.
-3. **Rewrite sentinel-v2 git history** to remove the old DB password
-   (`git filter-repo`/BFG; force-push; expire reflogs/unreachable objects).
-   The password is already invalid, so this is cleanup not containment.
-   Schedule/coordinating this is your call because it rewrites shared history.
-4. Consider rotating the other reused dev/prod secrets (TORN_API_KEY,
-   ENCRYPTION_KEY, API_KEY_HASH_PEPPER, Klipy, Bufferflow DB password, Redis);
-   you chose DB+R2 only for this pass. `ENCRYPTION_KEY` needs a migration.
-5. Tailscale: the four repos still share `tag:ci`, deploys still use root,
-   and tailnet-allow-all means any tailnet device can reach every local port.
-   Move to per-repo tags/least-privilege ACLs and a non-root deploy user.
-   Close the 9 old root shell sessions (`who`).
-6. Not changed / accepted residual: beszel-agent host network + docker.sock;
+1. **Rotate the R2 API token** — I could not do this from the terminal:
+   Wrangler is not authenticated and the S3-compatible R2 key cannot create or
+   rotate Cloudflare API tokens. Create a new bucket-scoped R2 token in the
+   dashboard, then on `dejis-cloud` update the `r2` rclone remote, verify with
+   `rclone lsd r2:`, and delete the old token. **The old key is valid until
+   this is done.** (The history lines exposing it were removed.)
+2. **Cloudflare Access — not required** per your update: cloud/bull/sentry
+   have built-in auth; dashboard is public with Discord OAuth and our
+   guild/admin authorization checks; Bufferflow/Sequent are public showcases
+   and their *control APIs* now require tokens. No Access policy was applied.
+3. **Remaining reused secrets** — Bufferflow DB and Redis were rotated.
+   External keys (TORN_API_KEY, FF_SCOUTER_KEY, KLIPY_API_KEY, etc.) need
+   provider dashboards. `ENCRYPTION_KEY` / `API_KEY_HASH_PEPPER` were
+   deliberately not rotated: per the runbook that orphans every stored
+   encrypted API key / hash and forces re-enrolment.
+4. **Tailscale** — the four repos still share `tag:ci`, deploy still uses root,
+   and tailnet-allow-all lets any tailnet device reach every local port. This
+   needs Tailscale admin ACL changes and a non-root deploy user. Stale sessions
+   are now closed.
+5. Not changed / accepted residual: beszel-agent host network + docker.sock;
    root containers without cap_drop/no-new-privileges; parent-domain Sentinel
-   cookie (host-only discord cookies are improved, the session cookie remains
-   shared); no rate limiting on auth; anonymous Torn names remain in rosters;
-   `/v2/subversive/dibs/active` remains public game data; Vite dev-server
-   Dependabot advisories (dev-only, not production reachable).
+   session cookie; no rate limiting on auth; anonymous Torn names remain in
+   rosters; `/v2/subversive/dibs/active` remains public game data.
 
 ## Housekeeping
 
