@@ -157,6 +157,13 @@ asks for its token. Swagger is 404 in prod unless `SWAGGER_ENABLED=true`.
   API health 200, no NOAUTH/WRONGPASS logs.
 - **9 stale root sessions terminated** (`who` now empty); 5 R2 `rclone` history
   lines removed from `/root/.bash_history`.
+- **R2 API token rolled in Cloudflare** through the logged-in dashboard: the
+  `dejis-cloud-backup-api-token` (user token, bucket `dejis-cloud-backups`,
+  Object Read & Write) got new Token/Access Key/Secret values; old values are
+  invalid. `/root/.config/rclone/rclone.conf` was updated with the new
+  Access Key ID + Secret (mode 600) and `rclone lsd r2:dejis-cloud-backups`
+  plus a write/read/delete round-trip succeeded. The unrelated Workers Builds
+  token was not touched.
 - **All services are on immutable image tags** (`sentinel sha-14230e8`,
   `bufferflow sha-752cf07`, `sequent sha-39dd731`); the current tags are also
   pinned in the server env files so a manual `docker compose up` does not roll
@@ -168,26 +175,20 @@ asks for its token. Swagger is 404 in prod unless `SWAGGER_ENABLED=true`.
 
 ## Still needs a human
 
-1. **Rotate the R2 API token** — I could not do this from the terminal:
-   Wrangler is not authenticated and the S3-compatible R2 key cannot create or
-   rotate Cloudflare API tokens. Create a new bucket-scoped R2 token in the
-   dashboard, then on `dejis-cloud` update the `r2` rclone remote, verify with
-   `rclone lsd r2:`, and delete the old token. **The old key is valid until
-   this is done.** (The history lines exposing it were removed.)
-2. **Cloudflare Access — not required** per your update: cloud/bull/sentry
+1. **Cloudflare Access — not required** per your update: cloud/bull/sentry
    have built-in auth; dashboard is public with Discord OAuth and our
    guild/admin authorization checks; Bufferflow/Sequent are public showcases
    and their *control APIs* now require tokens. No Access policy was applied.
-3. **Remaining reused secrets** — Bufferflow DB and Redis were rotated.
+2. **Remaining reused secrets** — Bufferflow DB and Redis were rotated.
    External keys (TORN_API_KEY, FF_SCOUTER_KEY, KLIPY_API_KEY, etc.) need
    provider dashboards. `ENCRYPTION_KEY` / `API_KEY_HASH_PEPPER` were
    deliberately not rotated: per the runbook that orphans every stored
    encrypted API key / hash and forces re-enrolment.
-4. **Tailscale** — the four repos still share `tag:ci`, deploy still uses root,
+3. **Tailscale** — the four repos still share `tag:ci`, deploy still uses root,
    and tailnet-allow-all lets any tailnet device reach every local port. This
    needs Tailscale admin ACL changes and a non-root deploy user. Stale sessions
    are now closed.
-5. Not changed / accepted residual: beszel-agent host network + docker.sock;
+4. Not changed / accepted residual: beszel-agent host network + docker.sock;
    root containers without cap_drop/no-new-privileges; parent-domain Sentinel
    session cookie; no rate limiting on auth; anonymous Torn names remain in
    rosters; `/v2/subversive/dibs/active` remains public game data.
