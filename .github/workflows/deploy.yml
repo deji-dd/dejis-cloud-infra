@@ -6,10 +6,27 @@ on:
       - main
   workflow_dispatch:
 
+# Least privilege: this workflow only reads the repository. It does not push
+# images or write back to GitHub; SSH/deploy credentials are separate secrets.
+permissions:
+  contents: read
+
+# One deploy at a time to this host. Do not cancel an in-progress deploy: a
+# half-applied compose update is worse than a queued run.
+concurrency:
+  group: deploy-production
+  cancel-in-progress: false
+
 jobs:
   deploy:
     name: Deploy to dejis-cloud
     runs-on: ubuntu-latest
+    timeout-minutes: 20
+    # Gate for required reviewers: create the `production` environment in the
+    # repository settings (Settings -> Environments) and add required
+    # reviewers there. GitHub only enforces protection rules for jobs that
+    # reference the environment.
+    environment: production
     env:
       SERVER_HOST: dejis-cloud
       SERVER_USER: root
@@ -19,28 +36,52 @@ jobs:
 
     steps:
       - name: Checkout Repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       - name: Connect to Tailscale
-        uses: tailscale/github-action@v3
+        uses: tailscale/github-action@6cae46e2d796f265265cfcf628b72a32b4d7cade # v3.3.0
         with:
           oauth-client-id: ${{ secrets.TS_OAUTH_CLIENT_ID }}
           oauth-secret: ${{ secrets.TS_OAUTH_SECRET }}
           tags: tag:ci
 
+      - name: Configure pinned SSH known_hosts
+        env:
+          # Public host key of `dejis-cloud` (ed25519,
+          # SHA256:n8SkCf/fnO5dBhOb9lepuZNsTNpChRN38CpJktToTlM), fetched over
+          # the tailnet. Public key, not a secret. Override with the repository
+          # variable SSH_KNOWN_HOSTS if the host key is ever rotated.
+          SSH_KNOWN_HOST: ${{ vars.SSH_KNOWN_HOSTS || 'dejis-cloud ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIKoiSXX+3bfjw0V5Cgq2r/YK4n4rmRzlzYO0abzvSYY5' }}
+        run: |
+          set -euo pipefail
+          install -d -m 0700 "$HOME/.ssh"
+          printf '%s\n' "${SSH_KNOWN_HOST}" > "$HOME/.ssh/known_hosts"
+          chmod 600 "$HOME/.ssh/known_hosts"
+          # Every ssh/scp call below targets `dejis-cloud`, so this Host block
+          # makes host-key verification fail closed. There is no
+          # StrictHostKeyChecking=no left in this workflow.
+          printf '%s\n' \
+            'Host dejis-cloud' \
+            '  StrictHostKeyChecking yes' \
+            '  UserKnownHostsFile ~/.ssh/known_hosts' \
+            '  ConnectTimeout 15' \
+            '  ServerAliveInterval 15' \
+            '  ServerAliveCountMax 4' >> "$HOME/.ssh/config"
+          chmod 600 "$HOME/.ssh/config"
+
       - name: Setup Server Directories & Socket Permissions
         run: |
-          ssh -o StrictHostKeyChecking=no ${SERVER_USER}@${SERVER_HOST} "bash -s" << EOF
+          ssh ${SERVER_USER}@${SERVER_HOST} "bash -s" << EOF
             set -euo pipefail
             echo "Creating and configuring PostgreSQL socket directory for IPC..."
             mkdir -p "${SOCKET_DIR}"
-            chown -R 999:999 "${SOCKET_DIR}"
-            chmod 777 "${SOCKET_DIR}"
+            chown 0:999 "${SOCKET_DIR}"
+            chmod 0770 "${SOCKET_DIR}"
 
             echo "Creating and configuring Redis socket directory for IPC..."
             mkdir -p "${REDIS_SOCKET_DIR}"
-            chown -R 999:999 "${REDIS_SOCKET_DIR}"
-            chmod 777 "${REDIS_SOCKET_DIR}"
+            chown 999:999 "${REDIS_SOCKET_DIR}"
+            chmod 0770 "${REDIS_SOCKET_DIR}"
 
             echo "Ensuring deployment directory exists..."
             mkdir -p "${DEPLOY_DIR}"
@@ -49,13 +90,17 @@ jobs:
       - name: Sync Infrastructure Files
         run: |
           echo "Streaming repository files to ${SERVER_HOST}:${DEPLOY_DIR}..."
-          tar -czf - --exclude='.git' --exclude='.env' --exclude='.github' . | \
-            ssh -o StrictHostKeyChecking=no ${SERVER_USER}@${SERVER_HOST} \
-            "tar -xzf - -C ${DEPLOY_DIR}"
+          # No .env* file may leave the runner or overwrite the server's live
+          # .env. --no-same-owner keeps runner UID 1001 from owning root-run
+          # scripts and config: extracted files are owned by the extracting
+          # (root) user instead.
+          tar -czf - --exclude='.git' --exclude='.github' --exclude='.env*' . | \
+            ssh ${SERVER_USER}@${SERVER_HOST} \
+            "tar -xzf - --no-same-owner -C ${DEPLOY_DIR}"
 
       - name: Install Socket Directory tmpfiles Config
         run: |
-          ssh -o StrictHostKeyChecking=no ${SERVER_USER}@${SERVER_HOST} "bash -s" << EOF
+          ssh ${SERVER_USER}@${SERVER_HOST} "bash -s" << EOF
             set -euo pipefail
             # /var/run is tmpfs: socket dirs disappear on reboot and Docker
             # recreates them root-owned/0755, breaking both postgres and redis.
@@ -68,8 +113,10 @@ jobs:
             else
               echo "==> systemd-tmpfiles unavailable; applying directly (no reboot persistence)."
               mkdir -p "${SOCKET_DIR}" "${REDIS_SOCKET_DIR}"
-              chown 999:999 "${SOCKET_DIR}" "${REDIS_SOCKET_DIR}"
-              chmod 777 "${SOCKET_DIR}" "${REDIS_SOCKET_DIR}"
+              chown 0:999 "${SOCKET_DIR}"
+              chmod 0770 "${SOCKET_DIR}"
+              chown 999:999 "${REDIS_SOCKET_DIR}"
+              chmod 0770 "${REDIS_SOCKET_DIR}"
             fi
           EOF
 
@@ -79,12 +126,12 @@ jobs:
           # script committed as 100644 lands non-executable, and cron's direct
           # invocation then dies with "Permission denied" into a log nobody
           # reads -- which is exactly how backups were skipped on Oct 8/18/19.
-          ssh -o StrictHostKeyChecking=no ${SERVER_USER}@${SERVER_HOST} \
+          ssh ${SERVER_USER}@${SERVER_HOST} \
             "chmod +x ${DEPLOY_DIR}/scripts/*.sh"
 
       - name: Verify Server .env Exists
         run: |
-          ssh -o StrictHostKeyChecking=no ${SERVER_USER}@${SERVER_HOST} "bash -s" << EOF
+          ssh ${SERVER_USER}@${SERVER_HOST} "bash -s" << EOF
             set -euo pipefail
             if [ ! -f "${DEPLOY_DIR}/.env" ]; then
               echo "::error::Missing .env file at ${DEPLOY_DIR}/.env on ${SERVER_HOST}!"
@@ -96,12 +143,12 @@ jobs:
 
       - name: Pull Docker Images
         run: |
-          ssh -o StrictHostKeyChecking=no ${SERVER_USER}@${SERVER_HOST} \
+          ssh ${SERVER_USER}@${SERVER_HOST} \
             "cd ${DEPLOY_DIR} && docker compose pull"
 
       - name: Deploy Containers with Docker Compose
         run: |
-          ssh -o StrictHostKeyChecking=no ${SERVER_USER}@${SERVER_HOST} \
+          ssh ${SERVER_USER}@${SERVER_HOST} \
             "cd ${DEPLOY_DIR} && docker compose up -d --remove-orphans"
 
       # shared_preload_libraries only loads the module; the extension still has
@@ -109,7 +156,7 @@ jobs:
       # every deploy and covers databases created later.
       - name: Enable pg_stat_statements in Every Database
         run: |
-          ssh -o StrictHostKeyChecking=no ${SERVER_USER}@${SERVER_HOST} "bash -s" << 'EOF'
+          ssh ${SERVER_USER}@${SERVER_HOST} "bash -s" << 'EOF'
             set -euo pipefail
             cd /opt/dejis-cloud-infra
             # `docker compose up -d` returns as soon as the container is
@@ -120,14 +167,18 @@ jobs:
               sleep 2
             done
             docker compose exec -T postgres pg_isready -U postgres
-            databases=$(docker compose exec -T postgres psql -U postgres -tAc "select datname from pg_database where datistemplate = false and datname <> 'postgres'")
+            # All roles on prod authenticate with SCRAM, so `psql` needs the
+            # password already present in the container env. `sh -c ... "$@"`
+            # forwards PGPASSWORD without rendering it into a process argv
+            # outside the container or into the runner log.
+            databases=$(docker compose exec -T postgres sh -c 'PGPASSWORD="$POSTGRES_PASSWORD" exec "$@"' _ psql -U postgres -tAc "select datname from pg_database where datistemplate = false and datname <> 'postgres'")
             for db in $databases; do
               echo "==> pg_stat_statements in $db"
-              docker compose exec -T postgres psql -U postgres -d "$db" -c "CREATE EXTENSION IF NOT EXISTS pg_stat_statements;"
+              docker compose exec -T postgres sh -c 'PGPASSWORD="$POSTGRES_PASSWORD" exec "$@"' _ psql -U postgres -d "$db" -c "CREATE EXTENSION IF NOT EXISTS pg_stat_statements;"
             done
           EOF
 
       - name: Verify Container Status
         run: |
-          ssh -o StrictHostKeyChecking=no ${SERVER_USER}@${SERVER_HOST} \
+          ssh ${SERVER_USER}@${SERVER_HOST} \
             "cd ${DEPLOY_DIR} && docker compose ps"

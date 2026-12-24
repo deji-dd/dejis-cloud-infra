@@ -1,9 +1,36 @@
 services:
   postgres:
-    image: postgres:18
+    # Pinned by manifest-list digest (was postgres:18). Re-pin deliberately
+    # with `docker buildx imagetools inspect postgres:18` when upgrading; a
+    # mutable tag is re-resolved on every deploy and can change the image
+    # under us without review.
+    image: postgres@sha256:5bf055c7e002b432aea71501b03b09c53097f68e4456a87529efb48637fae579
     container_name: postgres
     restart: unless-stopped
+    # Run as the image's own postgres user (uid/gid 999) instead of root.
+    # Besides dropping root, this is what keeps /var/run/postgresql at 0770:
+    # the official docker-entrypoint.sh runs `chmod 03775 /run/postgresql`
+    # when it starts as root (or owns the directory), which would widen the
+    # host-mounted socket dir back to 0775. With the dir owned root:999 and
+    # the server running as 999, that chmod fails harmlessly and 0770 stays.
+    # (The socket FILE mode is set explicitly by unix_socket_permissions, so
+    # it is always 0770 regardless of umask.)
+    user: "999:999"
     # -c listen_addresses='' disables TCP listening completely, forcing IPC (Unix Domain Socket) only
+    #
+    # AUTH: pg_hba.conf is tracked at postgres/pg_hba.conf and mounted read-only
+    # at /etc/postgresql/pg_hba.conf. -c hba_file=... makes Postgres use that
+    # file instead of the trust-by-default $PGDATA/pg_hba.conf. Every local
+    # socket and loopback TCP connection now requires a SCRAM-SHA-256 password
+    # (no trust/peer); non-loopback TCP is explicitly rejected in case
+    # listen_addresses is ever changed. Existing clusters need a container
+    # restart to pick up hba_file (see README "PostgreSQL authentication").
+    #
+    # SOCKET: unix_socket_permissions=0770 (owner/group only). The socket is
+    # created as postgres (uid/gid 999) in the host dir /var/run/postgres-sockets
+    # (mounted at /var/run/postgresql), which tmpfiles creates as root:999 0770.
+    # Non-root containers that mount it need supplementary gid 999 (group_add),
+    # e.g. glitchtip below and sequent in its own repo.
     #
     # The remaining flags are explicit tuning. Out of the box postgres:18 runs
     # shared_buffers=128MB / work_mem=4MB / maintenance_work_mem=64MB, which is
@@ -21,6 +48,9 @@ services:
     command: >-
       postgres
       -c listen_addresses=''
+      -c hba_file=/etc/postgresql/pg_hba.conf
+      -c unix_socket_directories=/var/run/postgresql
+      -c unix_socket_permissions=0770
       -c shared_preload_libraries=pg_stat_statements
       -c shared_buffers=${POSTGRES_SHARED_BUFFERS:-512MB}
       -c effective_cache_size=${POSTGRES_EFFECTIVE_CACHE_SIZE:-2GB}
@@ -32,10 +62,18 @@ services:
     environment:
       POSTGRES_DB: ${POSTGRES_DB:-dejis_db}
       POSTGRES_USER: ${POSTGRES_USER:-postgres}
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-postgres}
+      # Required: no insecure `:-postgres` fallback. Compose refuses to start
+      # if POSTGRES_PASSWORD is missing, like REDIS_PASSWORD/GLITCHTIP_*.
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set in .env}
+      # Only consulted when PGDATA is empty (a brand-new cluster). Make the
+      # initdb-generated $PGDATA/pg_hba.conf SCRAM-only as well, so a later
+      # boot without the hba_file override is not trust-by-default.
+      POSTGRES_INITDB_ARGS: "--auth-local=scram-sha-256 --auth-host=scram-sha-256"
     volumes:
       # Host socket directory mounted to PostgreSQL standard socket directory for IPC
       - /var/run/postgres-sockets:/var/run/postgresql
+      # Tracked authentication rules (override hba_file above), read-only
+      - ./postgres/pg_hba.conf:/etc/postgresql/pg_hba.conf:ro
       # Persistent database storage (PostgreSQL 18+ stores versioned data under /var/lib/postgresql)
       - postgres_data:/var/lib/postgresql
     shm_size: 256mb
@@ -47,14 +85,17 @@ services:
       start_period: 15s
 
   redis:
-    image: redis:latest
+    # Pinned by manifest-list digest (was redis:latest) — see postgres above.
+    image: redis@sha256:f0f308ce3b9a22a57e11df9e8d7fdfc48daf4351c3ca3d2c017a2fb0e9df071a
     container_name: redis
     restart: unless-stopped
     # --port 0 disables TCP listening completely, forcing IPC (Unix Domain Socket) only.
     # --appendonly yes enables AOF persistence so data survives restarts.
-    # requirepass is defense-in-depth: --unixsocketperm 777 lets any local process
-    # reach the socket, so it must still authenticate. REDIS_PASSWORD has no
-    # insecure default in git — it must be set in .env.
+    # --unixsocketperm 0770 restricts the socket to uid/gid 999 (the redis user
+    # inside the container, and the group non-root clients must join via
+    # group_add: 999). requirepass stays as defense-in-depth for anything that
+    # does make it into that group. REDIS_PASSWORD has no insecure default in
+    # git — it must be set in .env.
     #
     # maxmemory defaults to 512mb (~13% of the 3.8GiB host). Measured: postgres
     # 1.06GiB, sentinels ~290MiB, everything else ~160MiB, ~1.8GiB available --
@@ -65,7 +106,7 @@ services:
       redis-server
       --port 0
       --unixsocket /var/run/redis/redis.sock
-      --unixsocketperm 777
+      --unixsocketperm 0770
       --appendonly yes
       --maxmemory ${REDIS_MAXMEMORY:-512mb}
       --maxmemory-policy noeviction
@@ -86,11 +127,15 @@ services:
       start_period: 5s
 
   beszel:
-    image: henrygd/beszel:latest
+    # Pinned by manifest-list digest (was henrygd/beszel:latest).
+    image: henrygd/beszel@sha256:b0be90bd4aee2993fde763032a5098ce4386fba43cfe5031ec017b8d9e8c97a2
     container_name: beszel
     restart: unless-stopped
+    # Loopback only: the public route is the Cloudflare Tunnel in front of
+    # https://cloud.ayodeji.name.ng -> http://127.0.0.1:${BESZEL_PORT}. Do not
+    # publish this on 0.0.0.0 — Docker's iptables rules bypass UFW.
     ports:
-      - "${BESZEL_PORT:-8090}:8090"
+      - "127.0.0.1:${BESZEL_PORT:-8090}:8090"
     volumes:
       - beszel_data:/beszel_data
       - beszel_socket:/beszel_socket
@@ -104,7 +149,8 @@ services:
       start_period: 5s
 
   beszel-agent:
-    image: henrygd/beszel-agent:latest
+    # Pinned by manifest-list digest (was henrygd/beszel-agent:latest).
+    image: henrygd/beszel-agent@sha256:343254226ae57a5cc6f8c23c755b1464730aba2abc7043116a2e222711ec6e1a
     container_name: beszel-agent
     restart: unless-stopped
     network_mode: host
@@ -136,7 +182,8 @@ services:
   # sentry.ayodeji.name.ng -> http://127.0.0.1:3005 (route managed in the
   # Cloudflare dashboard, like the other subdomains), hence loopback bind.
   glitchtip:
-    image: glitchtip/glitchtip:6
+    # Pinned by manifest-list digest (was glitchtip/glitchtip:6).
+    image: glitchtip/glitchtip@sha256:a3d8eb1b36c1e1603d55ab32711ea3dd8115874742a781a57391a62a16e0dff6
     container_name: glitchtip
     restart: unless-stopped
     depends_on:
@@ -144,6 +191,12 @@ services:
         condition: service_healthy
     ports:
       - "127.0.0.1:${GLITCHTIP_PORT:-3005}:8000"
+    # The image runs as app:app (uid/gid 5000), not root. The Postgres socket
+    # is 0770 owned by gid 999, so grant the container supplementary gid 999
+    # (same numeric gid as the `postgres` group inside postgres:18). Without
+    # this GlitchTip cannot even traverse /var/run/postgresql.
+    group_add:
+      - "999"
     volumes:
       - /var/run/postgres-sockets:/var/run/postgresql
       - glitchtip_uploads:/code/uploads
@@ -178,4 +231,3 @@ volumes:
   beszel_agent_data:
   beszel_socket:
   glitchtip_uploads:
-

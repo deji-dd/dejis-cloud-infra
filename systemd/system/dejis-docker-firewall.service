@@ -1,0 +1,32 @@
+# Default-deny ingress to Docker-published ports from non-loopback / non-tailnet
+# interfaces (DOCKER-USER), applied after Docker starts. See
+# scripts/harden-docker-firewall.sh and README "Host firewall: DOCKER-USER
+# default drop" for install/verify/rollback.
+#
+# Install on dejis-cloud:
+#   install -m 0644 /opt/dejis-cloud-infra/systemd/system/dejis-docker-firewall.service /etc/systemd/system/
+#   systemctl daemon-reload
+#   systemctl enable --now dejis-docker-firewall.service
+#
+# Rollback:
+#   systemctl disable --now dejis-docker-firewall.service
+#   rm /etc/systemd/system/dejis-docker-firewall.service && systemctl daemon-reload
+
+[Unit]
+Description=Default-deny public ingress to Docker-published ports (DOCKER-USER)
+Documentation=file:///opt/dejis-cloud-infra/README.md
+Requires=docker.service
+PartOf=docker.service
+After=docker.service network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/opt/dejis-cloud-infra/scripts/harden-docker-firewall.sh apply
+ExecReload=/opt/dejis-cloud-infra/scripts/harden-docker-firewall.sh apply
+ExecStop=/opt/dejis-cloud-infra/scripts/harden-docker-firewall.sh remove
+TimeoutStartSec=30
+
+[Install]
+WantedBy=multi-user.target
